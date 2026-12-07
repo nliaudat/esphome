@@ -3,12 +3,14 @@
 #ifdef USE_ESP_IDF
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
 #include "esphome/core/component.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#include "esphome/core/static_task.h"
 #include "esphome/core/string_ref.h"
 #include "esphome/components/filesystem/filesystem.h"
 #include "esphome/components/sensor/sensor.h"
@@ -17,9 +19,32 @@
 #endif
 
 #include "esp_err.h"
+#include "esp_tsdb.h"
+
 #include "tsdb_math.h"
 
 namespace esphome::tsdb {
+
+// A vfs_path is at most 15 bytes and file at most 64, plus the slash, a slot suffix
+// ("/.d/h0") and the terminator. The schemas enforce the byte limits.
+static constexpr size_t PATH_BUFFER_SIZE = 128;
+using PathBuffer = std::array<char, PATH_BUFFER_SIZE>;
+
+// What the storage task is asked to do: every one of these can rewrite most of the file.
+enum class StorageJob : uint8_t {
+  STORAGE_JOB_WRITE = 0,
+  STORAGE_JOB_SYNC = 1,
+  STORAGE_JOB_CLOSE = 2,
+};
+
+// The one flag shared with the storage task: the main loop sets RUNNING, the task sets DONE,
+// and the main loop applies the result and returns it to IDLE. The main loop leaves the
+// database, the values and the job results alone in every state but IDLE.
+enum class StorageState : uint8_t {
+  STORAGE_STATE_IDLE = 0,
+  STORAGE_STATE_RUNNING = 1,
+  STORAGE_STATE_DONE = 2,
+};
 
 struct TsdbColumn {
   StringRef name;
@@ -32,10 +57,11 @@ struct TsdbColumn {
   bool saturated_warned{false};
 };
 
-class TsdbComponent : public PollingComponent {
+class TsdbComponent final : public PollingComponent {
  public:
   void setup() override;
   void update() override;
+  void loop() override;
   void dump_config() override;
   void on_shutdown() override;
 
@@ -64,8 +90,24 @@ class TsdbComponent : public PollingComponent {
   bool resolve_timestamp_(uint32_t *timestamp, const LogString *&degraded);
   bool collect_values_(const LogString *&degraded);
   bool write_record_();
+  void finish_write_();
+  void after_write_();
   void flush_(bool force);
-  void format_path_(char *buffer, size_t size) const;  // NOLINT(readability-non-const-parameter)
+  void finish_sync_();
+  void start_job_(StorageJob job);
+  void run_job_();
+  void consume_job_result_();
+  bool wait_for_job_();
+  bool busy_() const {
+    return this->storage_state_.load(std::memory_order_acquire) !=
+           static_cast<uint8_t>(StorageState::STORAGE_STATE_IDLE);
+  }
+  static void storage_task_fn(void *arg);
+  PathBuffer format_path_() const;
+  bool sidecar_advanced_();
+  uint32_t newest_sidecar_seq_on_disk_() const;
+  bool read_disk_header_(tsdb_header_t *header) const;
+  bool folded_header_matches_();
 
   // Sized by TSDB_COLUMN_COUNT, emitted by the Python config; defines.h covers static analysis.
   StaticVector<TsdbColumn, TSDB_COLUMN_COUNT> columns_;
@@ -85,6 +127,14 @@ class TsdbComponent : public PollingComponent {
   uint32_t last_timestamp_{0};
   // Added to an uptime timestamp so the series continues after the newest stored record.
   uint32_t uptime_offset_{0};
+  // Newest durable header slot sequence seen, so a failed slot write is noticed.
+  uint32_t newest_sidecar_seq_{0};
+  StaticTask storage_task_;
+  // The record being written, applied by the main loop once the job is done.
+  const LogString *pending_degraded_{nullptr};
+  uint32_t pending_timestamp_{0};
+  // Set by the job, read by the main loop after DONE.
+  esp_err_t job_error_{ESP_OK};
   uint32_t writes_{0};
   uint32_t write_errors_{0};
   uint32_t reopen_errors_{0};
@@ -96,11 +146,16 @@ class TsdbComponent : public PollingComponent {
   uint32_t held_{0};
   uint32_t sentinel_{0};
 
+  std::atomic<uint8_t> storage_state_{static_cast<uint8_t>(StorageState::STORAGE_STATE_IDLE)};
+  StorageJob job_{StorageJob::STORAGE_JOB_WRITE};
   tsdbmath::MissingPolicy missing_policy_{tsdbmath::MISSING_SKIP};
   bool require_time_{true};
   bool db_lost_{false};
   bool dirty_{false};
   bool warned_time_{false};
+  // Whether the job's result reached the flash: the engine does not report every failed write.
+  bool job_durable_{false};
+  bool shutting_down_{false};
   // Raised by a failed sync and cleared only by the next successful one.
   bool sync_failed_{false};
 };

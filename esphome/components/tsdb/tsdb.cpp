@@ -14,10 +14,12 @@
 
 #include "esphome/components/filesystem/vfs.h"
 #include "esphome/core/application.h"
+#include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
 #include "esp_err.h"
+#include "esp_task_wdt.h"
 #include "esp_tsdb.h"
 
 namespace esphome::tsdb {
@@ -27,8 +29,15 @@ ESPHOME_LOG_TAG(TAG, "tsdb");
 // Room a copy-on-write filesystem needs for its own metadata while the history is rewritten.
 static constexpr uint64_t FILESYSTEM_RESERVED_BYTES = 16 * 1024;
 static constexpr uint32_t DROP_LOG_EVERY = 10;
+// The engine keeps its durable header slots beside the database, in two layouts.
+static constexpr const char *const SIDECAR_SUFFIXES[] = {".h0", ".h1", ".d/h0", ".d/h1"};
+// A shutdown gives up on a storage job that does not finish in this time.
+static constexpr uint32_t SHUTDOWN_JOB_TIMEOUT_MS = 30000;
 static constexpr uint32_t REOPEN_RETRY_MS = 300000;
-static constexpr size_t PATH_BUFFER_SIZE = 128;
+// A write keeps two engine blocks (1376 bytes each) on the stack above the stdio and
+// littlefs calls.
+static constexpr uint32_t STORAGE_TASK_STACK_SIZE = 8192;
+static constexpr UBaseType_t STORAGE_TASK_PRIORITY = 1;
 
 static_assert(tsdbmath::BLOCK_SIZE == TSDB_BLOCK_SIZE, "esp_tsdb changed TSDB_BLOCK_SIZE");
 static_assert(tsdbmath::BLOCK_HEADER_SIZE == TSDB_BLOCK_HEADER_SIZE, "esp_tsdb changed the block header");
@@ -40,6 +49,10 @@ static_assert(sizeof(tsdb_header_t) == tsdbmath::HEADER_BYTES, "esp_tsdb changed
 static_assert(tsdbmath::HEADER_BYTES == TSDB_V4_EXT_NAMES_OFFSET, "esp_tsdb changed the header size");
 static_assert(offsetof(tsdb_header_t, index_stride) + sizeof(uint32_t) <= tsdbmath::HEADER_BYTES,
               "esp_tsdb moved index_stride out of the header");
+static_assert(tsdbmath::SIDECAR1_BYTES == 12 + sizeof(tsdb_header_t), "esp_tsdb changed the TSH1 slot");
+static_assert(tsdbmath::SIDECAR2_BYTES == 16 + offsetof(tsdb_header_t, param_names) +
+                                              (sizeof(tsdb_header_t) - offsetof(tsdb_header_t, base_params)),
+              "esp_tsdb changed the TSH2 slot");
 
 void TsdbComponent::add_column(const char *name, double scale, double offset) {
   TsdbColumn column;
@@ -51,12 +64,78 @@ void TsdbComponent::add_column(const char *name, double scale, double offset) {
 
 void TsdbComponent::set_column_source(size_t index, sensor::Sensor *source) { this->columns_[index].source = source; }
 
-// NOLINTNEXTLINE(readability-non-const-parameter) -- snprintf() writes through the buffer.
-void TsdbComponent::format_path_(char *buffer, size_t size) const {
-  snprintf(buffer, size, "%s/%s", this->filesystem_->get_vfs()->get_base_path(), this->file_.c_str());
+PathBuffer TsdbComponent::format_path_() const {
+  PathBuffer buffer{};
+  snprintf(buffer.data(), buffer.size(), "%s/%s", this->filesystem_->get_vfs()->get_base_path(), this->file_.c_str());
+  return buffer;
+}
+
+// Both durable header slot formats start with {uint32 magic; uint32 seq}. The engine
+// ignores the result of its slot write, so a record that returns OK can still be
+// missing from the durable header: require the newest slot's sequence to advance.
+// Only a complete slot with a matching CRC counts, since that is all a reopen accepts.
+bool TsdbComponent::sidecar_advanced_() {
+  const uint32_t newest = this->newest_sidecar_seq_on_disk_();
+  if (newest == 0 || newest <= this->newest_sidecar_seq_)
+    return false;
+  this->newest_sidecar_seq_ = newest;
+  return true;
+}
+
+uint32_t TsdbComponent::newest_sidecar_seq_on_disk_() const {
+  const PathBuffer path_buffer = this->format_path_();
+  const char *path = path_buffer.data();
+  uint32_t newest = 0;
+  for (const char *suffix : SIDECAR_SUFFIXES) {
+    char slot[PATH_BUFFER_SIZE + 8];
+    snprintf(slot, sizeof(slot), "%s%s", path, suffix);
+    FILE *file = fopen(slot, "rb");
+    if (file == nullptr)
+      continue;
+    uint8_t buffer[tsdbmath::SIDECAR1_BYTES];  // the larger of the two slot formats
+    const size_t read = fread(buffer, 1, sizeof(buffer), file);
+    fclose(file);
+    const uint32_t seq = tsdbmath::sidecar_slot_seq(buffer, read);
+    if (seq > newest)
+      newest = seq;
+  }
+  return newest;
+}
+
+// The header as it currently is on disk, independent of the engine's in-memory copy.
+bool TsdbComponent::read_disk_header_(tsdb_header_t *header) const {
+  const PathBuffer path_buffer = this->format_path_();
+  const char *path = path_buffer.data();
+  FILE *file = fopen(path, "rb");
+  if (file == nullptr)
+    return false;
+  tsdb_header_t persisted = {};
+  const size_t read = fread(&persisted, 1, sizeof(persisted), file);
+  fclose(file);
+  if (read != sizeof(persisted))
+    return false;
+  // Writing through the parameter keeps it a genuine output argument.
+  *header = persisted;
+  return true;
+}
+
+// A fold is only durable when the file's header describes what the engine holds in
+// memory; tsdb_sync_h() returns OK even when its header write failed.
+bool TsdbComponent::folded_header_matches_() {
+  tsdb_header_t persisted = {};
+  if (!this->read_disk_header_(&persisted) || persisted.magic != static_cast<uint32_t>(TSDB_MAGIC))
+    return false;
+  tsdb_stats_t stats = {};
+  if (tsdb_get_stats_h(static_cast<tsdb_t *>(this->db_), &stats) != ESP_OK)
+    return false;
+  // total_records is clamped to the ring capacity in the stats, so compare the fields
+  // the engine copies straight from the header.
+  return persisted.total_writes == stats.total_writes && persisted.total_evictions == stats.total_evictions &&
+         persisted.newest_timestamp == stats.newest_timestamp && persisted.max_records == stats.max_records;
 }
 
 void TsdbComponent::setup() {
+  this->disable_loop();  // only needed while a storage job runs
   if (!this->check_filesystem_()) {
     this->mark_failed(LOG_STR("filesystem not usable"));
     return;
@@ -68,13 +147,30 @@ void TsdbComponent::setup() {
   if (this->db_ != nullptr) {
     ESP_LOGI(TAG, "%s: history opened", this->file_.c_str());
   }
+  // Writes and syncs can rewrite most of the file (seconds on a large history), so
+  // they run on their own task instead of stalling the main loop.
+  if (!this->storage_task_.create(TsdbComponent::storage_task_fn, "tsdb_storage", STORAGE_TASK_STACK_SIZE, this,
+                                  STORAGE_TASK_PRIORITY, false)) {
+    ESP_LOGW(TAG, "%s: no storage task - writing the history on the main loop", this->file_.c_str());
+  }
 }
 
 void TsdbComponent::on_shutdown() {
-  if (this->db_ != nullptr) {
+  this->shutting_down_ = true;
+  // Finish the job in flight, sync what is pending, then close: closing rewrites the header.
+  bool idle = this->wait_for_job_();
+  if (idle && this->db_ != nullptr && this->dirty_) {
     this->flush_(true);
+    idle = this->wait_for_job_();
+  }
+  if (idle && this->db_ != nullptr) {
     ESP_LOGI(TAG, "%s: closing on shutdown", this->file_.c_str());
-    this->close_database_();
+    this->start_job_(StorageJob::STORAGE_JOB_CLOSE);
+    idle = this->wait_for_job_();
+  }
+  if (!idle) {
+    ESP_LOGE(TAG, "%s: the storage task did not finish - leaving the database open", this->file_.c_str());
+    return;
   }
 }
 
@@ -88,8 +184,8 @@ bool TsdbComponent::check_filesystem_() {
              LOG_STR_ARG(filesystem::fs_error_to_string(err)));
     return false;
   }
-  char path[PATH_BUFFER_SIZE];
-  this->format_path_(path, sizeof(path));
+  const PathBuffer path_buffer = this->format_path_();
+  const char *path = path_buffer.data();
   struct stat info = {};
   const uint64_t stored = ::stat(path, &info) == 0 ? static_cast<uint64_t>(info.st_size) : 0;
   // A sync rewrites the whole file copy-on-write, so there must be room for it twice. Other files
@@ -116,8 +212,8 @@ bool TsdbComponent::open_database_() {
              static_cast<uint32_t>(this->columns_.size()));
     return false;
   }
-  char path[PATH_BUFFER_SIZE];
-  this->format_path_(path, sizeof(path));
+  const PathBuffer path_buffer = this->format_path_();
+  const char *path = path_buffer.data();
 
   tsdb_config_t config = {};
   config.filepath = path;
@@ -175,12 +271,15 @@ bool TsdbComponent::open_database_() {
              " - recreate the history to change it",
              this->file_.c_str(), saved_stride, this->index_stride_);
   }
+  // Seed the durable-slot baseline from what is on disk now (an unclean shutdown leaves
+  // slots the engine will keep using), so the next write must really advance it.
+  this->newest_sidecar_seq_ = this->newest_sidecar_seq_on_disk_();
   return true;
 }
 
 bool TsdbComponent::read_saved_index_stride_(uint32_t *stride) const {
-  char path[PATH_BUFFER_SIZE];
-  this->format_path_(path, sizeof(path));
+  const PathBuffer path_buffer = this->format_path_();
+  const char *path = path_buffer.data();
   FILE *file = fopen(path, "rb");
   const int32_t field = static_cast<int32_t>(offsetof(tsdb_header_t, index_stride));
   uint32_t value = 0;
@@ -233,14 +332,37 @@ void TsdbComponent::reopen_if_lost_() {
   this->status_clear_warning();
 }
 
+void TsdbComponent::loop() {
+  this->consume_job_result_();
+  if (!this->busy_())
+    this->disable_loop();
+}
+
 void TsdbComponent::update() {
+  this->consume_job_result_();
+  // The storage task holds the engine lock for the whole job; touching the database here
+  // would park the main loop behind it, so this interval's sample is dropped and counted.
+  if (this->busy_()) {
+    this->dropped_++;
+    return;
+  }
   if (this->db_ == nullptr) {
-    if (this->db_lost_)
+    if (this->db_lost_) {
       this->dropped_++;
+    }
     this->reopen_if_lost_();
     return;
   }
-  this->write_record_();
+  // A started write runs this once it is done.
+  if (!this->write_record_())
+    this->after_write_();
+}
+
+// The periodic sync that follows every sample, written or not.
+void TsdbComponent::after_write_() {
+  // A write that failed dropped the handle; a shutdown syncs on its own.
+  if (this->db_ == nullptr || this->shutting_down_)
+    return;
   this->flush_(false);
 }
 
@@ -306,7 +428,7 @@ bool TsdbComponent::collect_values_(const LogString *&degraded) {
       column.hold_warned = false;
       column.sentinel_warned = false;  // so a later outage logs again
       bool saturated = false;
-      column.held = tsdbmath::encode(column.source->state, column.scale, column.offset, &saturated);
+      const int16_t raw = tsdbmath::encode(column.source->state, column.scale, column.offset, &saturated);
       if (saturated) {
         this->saturated_++;
         // Per column, so the first clamp of every column is named even when another one clamps on every record.
@@ -320,7 +442,7 @@ bool TsdbComponent::collect_values_(const LogString *&degraded) {
       } else {
         column.saturated_warned = false;  // a value that fits re-arms the log
       }
-      this->values_.push_back(column.held);
+      this->values_.push_back(raw);
       continue;
     }
     if (this->missing_policy_ == tsdbmath::MISSING_HOLD && column.held != tsdbmath::RAW_UNKNOWN) {
@@ -367,56 +489,161 @@ bool TsdbComponent::write_record_() {
   if (!this->collect_values_(degraded))
     return false;
 
-  const esp_err_t err = tsdb_write_h(static_cast<tsdb_t *>(this->db_), timestamp, this->values_.data());
-  if (err != ESP_OK) {
+  this->pending_timestamp_ = timestamp;
+  this->pending_degraded_ = degraded;
+  this->start_job_(StorageJob::STORAGE_JOB_WRITE);
+  return true;
+}
+
+void TsdbComponent::finish_write_() {
+  if (this->job_error_ != ESP_OK) {
     this->write_errors_++;
-    ESP_LOGE(TAG, "%s: writing a record failed: %s", this->file_.c_str(), esp_err_to_name(err));
+    ESP_LOGE(TAG, "%s: writing a record failed: %s", this->file_.c_str(), esp_err_to_name(this->job_error_));
     this->status_set_warning(LOG_STR("writing a record failed"));
     // The engine closed the handle; recover instead of failing every write.
     if (!tsdb_is_initialized_h(static_cast<tsdb_t *>(this->db_)))
       this->invalidate_database_(LOG_STR("a write failed and closed the database"));
-    return false;
+    return;
   }
-  this->writes_++;
-  if (this->warned_time_)
-    this->uptime_timestamps_++;
-  this->last_timestamp_ = timestamp;
+  this->last_timestamp_ = this->pending_timestamp_;
   this->dropped_backwards_ = 0;
   this->dirty_ = true;
+  if (!this->job_durable_) {
+    this->write_errors_++;
+    ESP_LOGE(TAG, "%s: the record's durable header write failed - a reboot may drop it", this->file_.c_str());
+    this->status_set_warning(LOG_STR("the durable header write failed"));
+    return;
+  }
+  this->writes_++;
+  // "hold" repeats the last stored value, so a dropped or failed record must not change it.
+  for (size_t index = 0; index < this->columns_.size(); index++) {
+    if (this->values_[index] != tsdbmath::RAW_UNKNOWN)
+      this->columns_[index].held = this->values_[index];
+  }
+  if (this->warned_time_)
+    this->uptime_timestamps_++;
   // Only a clean record clears the warning: a held, sentinel or clamped value is not healthy.
-  if (degraded != nullptr) {
-    this->status_set_warning(degraded);
+  if (this->pending_degraded_ != nullptr) {
+    this->status_set_warning(this->pending_degraded_);
   } else if (!this->sync_failed_) {
     this->status_clear_warning();
   }
-  return true;
 }
 
 void TsdbComponent::flush_(bool force) {
-  if (this->db_ == nullptr)
-    return;
-  if (!this->dirty_)
+  if (this->db_ == nullptr || !this->dirty_ || this->busy_())
     return;
   const uint32_t now = App.get_loop_component_start_time();
   if (!force && this->last_sync_ != 0 && this->sync_interval_ > 0 && now - this->last_sync_ < this->sync_interval_)
     return;
   this->last_sync_ = now == 0 ? 1 : now;
+  this->start_job_(StorageJob::STORAGE_JOB_SYNC);
+}
 
-  // The sync copy-on-writes to end of file (3.7-5.1 s) and stalls the loop; the sidecar header holds the count.
-  const esp_err_t err = tsdb_sync_h(static_cast<tsdb_t *>(this->db_));
-  if (err != ESP_OK) {
-    this->write_errors_++;
-    this->sync_failed_ = true;
-    ESP_LOGE(TAG, "%s: sync failed: %s", this->file_.c_str(), esp_err_to_name(err));
-    // A later successful write must not clear this: only a sync that works may.
-    this->status_set_warning(LOG_STR("syncing the history failed"));
-    if (!tsdb_is_initialized_h(static_cast<tsdb_t *>(this->db_)))
-      this->invalidate_database_(LOG_STR("a sync failed and closed the database"));
+// Hands the database to the storage task, or does the job here when there is no task.
+void TsdbComponent::start_job_(StorageJob job) {
+  this->job_ = job;
+  this->storage_state_.store(static_cast<uint8_t>(StorageState::STORAGE_STATE_RUNNING), std::memory_order_release);
+  if (!this->storage_task_.is_created()) {
+    this->run_job_();
+    this->consume_job_result_();
     return;
   }
-  this->sync_failed_ = false;
-  this->dirty_ = false;
-  ESP_LOGD(TAG, "%s: synced after %" PRIu32 " writes", this->file_.c_str(), this->writes_);
+  this->enable_loop();
+  xTaskNotify(this->storage_task_.get_handle(), 1, eSetValueWithOverwrite);
+}
+
+// The part of a job that touches the flash. It leaves the component's bookkeeping to the
+// main loop and ends by publishing DONE.
+void TsdbComponent::run_job_() {
+  auto *db = static_cast<tsdb_t *>(this->db_);
+  this->job_durable_ = false;
+  switch (this->job_) {
+    case StorageJob::STORAGE_JOB_WRITE:
+      this->job_error_ = tsdb_write_h(db, this->pending_timestamp_, this->values_.data());
+      // The record block is in the file, but its durable header slot write can fail without
+      // the engine reporting it; a reboot would then drop the record from the history.
+      this->job_durable_ = this->job_error_ == ESP_OK && this->sidecar_advanced_();
+      break;
+    case StorageJob::STORAGE_JOB_SYNC:
+      this->job_error_ = tsdb_sync_h(db);
+      // The engine ignores the error of the header fold, so a sync that "succeeded" can
+      // still leave the old header in the file: confirm what reached the disk.
+      this->job_durable_ = this->job_error_ == ESP_OK && this->folded_header_matches_();
+      break;
+    case StorageJob::STORAGE_JOB_CLOSE:
+      this->job_error_ = tsdb_close_h(db);
+      break;
+  }
+  this->storage_state_.store(static_cast<uint8_t>(StorageState::STORAGE_STATE_DONE), std::memory_order_release);
+}
+
+void TsdbComponent::storage_task_fn(void *arg) {
+  auto *self = static_cast<TsdbComponent *>(arg);
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    // littlefs feeds the task watchdog on every flash operation, which logs an error for a
+    // task that is not watched. Watch this one only while it works: it blocks when idle.
+    const bool watched = esp_task_wdt_add(nullptr) == ESP_OK;
+    self->run_job_();
+    if (watched)
+      esp_task_wdt_delete(nullptr);
+  }
+}
+
+// Applies a finished job on the main loop.
+void TsdbComponent::consume_job_result_() {
+  if (this->storage_state_.load(std::memory_order_acquire) != static_cast<uint8_t>(StorageState::STORAGE_STATE_DONE))
+    return;
+  this->storage_state_.store(static_cast<uint8_t>(StorageState::STORAGE_STATE_IDLE), std::memory_order_relaxed);
+  switch (this->job_) {
+    case StorageJob::STORAGE_JOB_WRITE:
+      this->finish_write_();
+      this->after_write_();
+      break;
+    case StorageJob::STORAGE_JOB_SYNC:
+      this->finish_sync_();
+      break;
+    case StorageJob::STORAGE_JOB_CLOSE:
+      if (this->job_error_ != ESP_OK) {
+        ESP_LOGE(TAG, "%s: closing the database failed: %s", this->file_.c_str(), esp_err_to_name(this->job_error_));
+      }
+      this->db_ = nullptr;
+      break;
+  }
+}
+
+void TsdbComponent::finish_sync_() {
+  if (this->job_error_ == ESP_OK && this->job_durable_) {
+    this->sync_failed_ = false;
+    this->dirty_ = false;
+    ESP_LOGD(TAG, "%s: synced after %" PRIu32 " writes", this->file_.c_str(), this->writes_);
+    return;
+  }
+  if (this->job_error_ != ESP_OK) {
+    ESP_LOGE(TAG, "%s: sync failed: %s", this->file_.c_str(), esp_err_to_name(this->job_error_));
+  } else {
+    ESP_LOGE(TAG, "%s: sync did not persist the header", this->file_.c_str());
+  }
+  this->write_errors_++;
+  // A later successful write must not clear this warning: only a sync that works may.
+  this->sync_failed_ = true;
+  this->status_set_warning(LOG_STR("syncing the history failed"));
+  if (!tsdb_is_initialized_h(static_cast<tsdb_t *>(this->db_)))
+    this->invalidate_database_(LOG_STR("a sync failed and closed the database"));
+}
+
+// Blocks until no job is in flight: only for a shutdown, which keeps the watchdog fed.
+bool TsdbComponent::wait_for_job_() {
+  const uint32_t started = millis();
+  while (this->busy_()) {
+    this->consume_job_result_();
+    if (millis() - started > SHUTDOWN_JOB_TIMEOUT_MS)
+      return false;
+    App.feed_wdt();
+    delay(10);
+  }
+  return true;
 }
 
 void TsdbComponent::dump_config() {
