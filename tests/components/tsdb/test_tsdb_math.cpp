@@ -128,4 +128,136 @@ TEST(TsdbMath, DecodeUnknownAndInvalidScale) {
   EXPECT_DOUBLE_EQ(tsdbmath::decode(123, 1.0), 123.0);
 }
 
+TEST(TsdbMath, StoredColumnsReadsOnlyAValidHeader) {
+  uint8_t buffer[16] = {};
+  buffer[0] = static_cast<uint8_t>(tsdbmath::FILE_MAGIC & 0xFF);
+  buffer[1] = static_cast<uint8_t>((tsdbmath::FILE_MAGIC >> 8) & 0xFF);
+  buffer[2] = static_cast<uint8_t>((tsdbmath::FILE_MAGIC >> 16) & 0xFF);
+  buffer[3] = static_cast<uint8_t>((tsdbmath::FILE_MAGIC >> 24) & 0xFF);
+  buffer[tsdbmath::HEADER_COLUMNS_OFFSET] = 4;
+  EXPECT_EQ(tsdbmath::stored_columns(buffer, sizeof(buffer)), 4u);
+  EXPECT_EQ(tsdbmath::stored_columns(nullptr, sizeof(buffer)), 0u);
+  // Too short to hold the column count.
+  EXPECT_EQ(tsdbmath::stored_columns(buffer, tsdbmath::HEADER_COLUMNS_OFFSET), 0u);
+  // A foreign magic must never authorize deleting the file.
+  buffer[0] ^= 0xFF;
+  EXPECT_EQ(tsdbmath::stored_columns(buffer, sizeof(buffer)), 0u);
+  buffer[0] ^= 0xFF;
+  // Zero, or more columns than the engine supports.
+  buffer[tsdbmath::HEADER_COLUMNS_OFFSET] = 0;
+  EXPECT_EQ(tsdbmath::stored_columns(buffer, sizeof(buffer)), 0u);
+  buffer[tsdbmath::HEADER_COLUMNS_OFFSET] = static_cast<uint8_t>(tsdbmath::MAX_COLUMNS + 1);
+  EXPECT_EQ(tsdbmath::stored_columns(buffer, sizeof(buffer)), 0u);
+}
+
+TEST(TsdbMath, AggregateSkipsTheUnknownSentinel) {
+  tsdbmath::Aggregate aggregate;
+  EXPECT_TRUE(std::isnan(aggregate.average()));
+  EXPECT_TRUE(std::isnan(aggregate.min()));
+  EXPECT_TRUE(std::isnan(aggregate.max()));
+  aggregate.add_raw(tsdbmath::RAW_UNKNOWN, 1.0);
+  EXPECT_EQ(aggregate.count(), 0u);
+  aggregate.add_raw(tsdbmath::encode(21.4, 10.0), 10.0);
+  EXPECT_DOUBLE_EQ(aggregate.average(), 21.4);
+  aggregate.add_raw(tsdbmath::RAW_UNKNOWN, 1.0);
+  aggregate.add_raw(tsdbmath::encode(10.0, 10.0), 10.0);
+  EXPECT_EQ(aggregate.count(), 2u);
+  EXPECT_NEAR(aggregate.average(), 15.7, 1e-9);
+  EXPECT_DOUBLE_EQ(aggregate.min(), 10.0);
+  EXPECT_DOUBLE_EQ(aggregate.max(), 21.4);
+}
+
+// Encoded values sort backwards on a negative scale, so min and max must come from
+// the decoded values rather than from the raw codes the engine compares.
+TEST(TsdbMath, AggregateKeepsOrderOnANegativeScale) {
+  tsdbmath::Aggregate aggregate;
+  aggregate.add_raw(tsdbmath::encode(10.0, -1.0), -1.0);
+  aggregate.add_raw(tsdbmath::encode(20.0, -1.0), -1.0);
+  EXPECT_DOUBLE_EQ(aggregate.min(), 10.0);
+  EXPECT_DOUBLE_EQ(aggregate.max(), 20.0);
+  EXPECT_NEAR(aggregate.average(), 15.0, 1e-9);
+}
+
+TEST(TsdbMath, AggregateAppliesTheOffset) {
+  tsdbmath::Aggregate aggregate;
+  aggregate.add_raw(tsdbmath::encode(21.4, 100.0, -40.0), 100.0, -40.0);
+  EXPECT_NEAR(aggregate.average(), 21.4, 1e-9);
+  EXPECT_NEAR(aggregate.min(), 21.4, 1e-9);
+}
+
+TEST(TsdbMath, Crc32MatchesTheReferenceVector) {
+  const uint8_t data[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+  EXPECT_EQ(crc32(0, data, sizeof(data)), 0xCBF43926u);
+}
+
+namespace {
+
+void put_u32_le(uint8_t *data, uint32_t value) {
+  data[0] = static_cast<uint8_t>(value);
+  data[1] = static_cast<uint8_t>(value >> 8);
+  data[2] = static_cast<uint8_t>(value >> 16);
+  data[3] = static_cast<uint8_t>(value >> 24);
+}
+
+void seal_slot(uint8_t *slot, size_t size) {
+  put_u32_le(slot + tsdbmath::SIDECAR_CRC_OFFSET,
+             crc32(0, slot + tsdbmath::SIDECAR_BODY_OFFSET, size - tsdbmath::SIDECAR_BODY_OFFSET));
+}
+
+}  // namespace
+
+// A reopen rejects a slot whose write stopped early or whose bytes are torn, so only a
+// complete slot with a matching CRC may count as durable.
+TEST(TsdbMath, SidecarSlotNeedsTheWholeSlotAndItsCrc) {
+  uint8_t slot[tsdbmath::SIDECAR1_BYTES] = {};
+  put_u32_le(slot, tsdbmath::SIDECAR1_MAGIC);
+  put_u32_le(slot + 4, 7);
+  slot[tsdbmath::SIDECAR_BODY_OFFSET] = 0x42;
+  seal_slot(slot, sizeof(slot));
+
+  EXPECT_EQ(tsdbmath::sidecar_slot_seq(slot, sizeof(slot)), 7u);
+  // Only the prefix reached the file.
+  EXPECT_EQ(tsdbmath::sidecar_slot_seq(slot, 8), 0u);
+  EXPECT_EQ(tsdbmath::sidecar_slot_seq(slot, sizeof(slot) - 1), 0u);
+  // A torn body fails the CRC.
+  slot[tsdbmath::SIDECAR_BODY_OFFSET] ^= 0xFF;
+  EXPECT_EQ(tsdbmath::sidecar_slot_seq(slot, sizeof(slot)), 0u);
+}
+
+TEST(TsdbMath, SidecarSlotValidatesTheSecondFormat) {
+  uint8_t slot[tsdbmath::SIDECAR2_BYTES] = {};
+  put_u32_le(slot, tsdbmath::SIDECAR2_MAGIC);
+  put_u32_le(slot + 4, 9);
+  put_u32_le(slot + 12, 3);  // legacy_seq is part of the CRC
+  seal_slot(slot, sizeof(slot));
+
+  EXPECT_EQ(tsdbmath::sidecar_slot_seq(slot, sizeof(slot)), 9u);
+  put_u32_le(slot, 0);
+  EXPECT_EQ(tsdbmath::sidecar_slot_seq(slot, sizeof(slot)), 0u);
+}
+
+TEST(TsdbMath, DumpWindowStartKeepsTheNewestRows) {
+  // rows * interval * margin back from the newest record.
+  EXPECT_EQ(tsdbmath::dump_window_start(10000, 100, 10, 60), 10000u - 10u * 60u * 2u);
+  // Never starts before the oldest record.
+  EXPECT_EQ(tsdbmath::dump_window_start(10000, 9900, 10, 60), 9900u);
+  // An empty history floors at 1.
+  EXPECT_EQ(tsdbmath::dump_window_start(100, 0, 10, 60), 1u);
+}
+
+TEST(TsdbMath, DumpSkipKeepsOnlyTheNewestRows) {
+  EXPECT_EQ(tsdbmath::dump_skip(500, 60), 440u);
+  EXPECT_EQ(tsdbmath::dump_skip(60, 60), 0u);
+  EXPECT_EQ(tsdbmath::dump_skip(10, 60), 0u);
+}
+
+TEST(TsdbMath, DumpNeedsWideningOnlyAboveTheOldestRecord) {
+  // A short window above the oldest record is widened to the whole history.
+  EXPECT_TRUE(tsdbmath::dump_needs_widening(10, 60, 5000, 100));
+  // A short window that already starts at the oldest record is the whole history.
+  EXPECT_FALSE(tsdbmath::dump_needs_widening(10, 60, 100, 100));
+  // Enough records need no widening.
+  EXPECT_FALSE(tsdbmath::dump_needs_widening(60, 60, 5000, 100));
+}
+
 }  // namespace esphome::tsdb::testing

@@ -8,23 +8,45 @@ from pathlib import Path
 import pytest
 import yaml
 
+from esphome import core
 import esphome.components
 from esphome.components import tsdb
 from esphome.components.filesystem import CONF_FILESYSTEM_ID
 from esphome.components.tsdb import (
     CONF_COLUMNS,
     CONF_MAX_FILE_SIZE,
+    CONF_MIN_FREE_BYTES,
     CONF_NAME,
     CONF_OFFSET,
     CONF_SCALE_FACTOR,
+    CONF_SENSOR,
+    DOMAIN,
     IDF_COMPONENTS,
     _final_validate,
+    _utf8_bytes,
+    _validate_buffer_pool_size,
+    _validate_column_name,
     _validate_config,
     _validate_file_name,
+    _validate_memory,
+    _validate_min_free_bytes,
     _validate_size,
 )
+from esphome.components.tsdb.sensor import (
+    CONF_AVERAGE,
+    CONF_COLUMN,
+    CONF_MIN,
+    _final_validate as _sensor_final_validate,
+)
+from esphome.config import Config
 import esphome.config_validation as cv
-from esphome.const import CONF_TIME
+from esphome.const import (
+    CONF_DEVICE_CLASS,
+    CONF_ID,
+    CONF_TIME,
+    CONF_TIME_ID,
+    CONF_UNIT_OF_MEASUREMENT,
+)
 import esphome.final_validate as fv
 
 
@@ -83,23 +105,192 @@ def test_validate_file_name_accepts_plain() -> None:
     assert _validate_file_name("history.tsdb") == "history.tsdb"
 
 
-def _column(
-    name: str = "temperature", scale_factor: float = 1.0, offset: float = 0.0
-) -> dict:
-    return {
+def test_utf8_bytes_counts_encoded_length() -> None:
+    validate = _utf8_bytes(4)
+    assert validate("abcd") == "abcd"
+    # Three characters, but six bytes once UTF-8 encoded.
+    with pytest.raises(cv.Invalid, match="at most 4 bytes"):
+        validate("\u00e4\u00f6\u00fc")
+
+
+@pytest.mark.parametrize("name", ["a,b", 'a"b', "a\nb", "a\rb"])
+def test_validate_column_name_rejects_csv_specials(name: str) -> None:
+    with pytest.raises(cv.Invalid, match="comma, a double quote or a line break"):
+        _validate_column_name(name)
+
+
+def test_validate_column_name_accepts_plain() -> None:
+    assert _validate_column_name("temperature") == "temperature"
+
+
+def test_validate_min_free_bytes_allows_zero() -> None:
+    assert _validate_min_free_bytes(0) == 0
+    assert _validate_min_free_bytes("32KB") == 32 * 1024
+
+
+@pytest.mark.parametrize("value", ["1KB", "2KB", "3KB", 3072, 3424])
+def test_validate_buffer_pool_size_keeps_the_query_block(value: object) -> None:
+    # The engine needs a full in-memory block for its read block, write cache and query block.
+    with pytest.raises(cv.Invalid, match="larger than 3424 bytes"):
+        _validate_buffer_pool_size(value)
+
+
+def test_validate_buffer_pool_size_accepts_a_usable_pool() -> None:
+    assert _validate_buffer_pool_size(3425) == 3425
+    assert _validate_buffer_pool_size("4KB") == 4096
+    assert _validate_buffer_pool_size("32KB") == 32 * 1024
+
+
+@pytest.mark.parametrize("page_size", [1024, 1500, 2048, 3000, 3072])
+def test_validate_config_rejects_a_page_that_splits_a_pool_block(
+    page_size: object,
+) -> None:
+    config = _config(paged_allocation=True, page_size=page_size)
+    with pytest.raises(cv.Invalid, match="splits an engine block across pages"):
+        _validate_config(config)
+
+
+@pytest.mark.parametrize("page_size", [4096, 6144, 8192])
+def test_validate_config_accepts_a_contiguous_page(page_size: int) -> None:
+    config = _config(paged_allocation=True, page_size=page_size)
+    assert _validate_config(config) is config
+
+
+def test_validate_config_ignores_the_page_size_without_paged_allocation() -> None:
+    config = _config(paged_allocation=False, page_size=1500)
+    assert _validate_config(config) is config
+
+
+def _column(name: str = "value", **kwargs: object) -> dict:
+    column: dict = {
         CONF_NAME: name,
-        CONF_SCALE_FACTOR: scale_factor,
-        CONF_OFFSET: offset,
+        CONF_SCALE_FACTOR: 1.0,
+        CONF_OFFSET: 0.0,
+        CONF_SENSOR: "source",
     }
+    column.update(kwargs)
+    return column
 
 
-def _config(columns: list[dict] | None = None, **overrides: int) -> dict:
-    config = {
-        CONF_COLUMNS: [_column()] if columns is None else columns,
+def _config(**kwargs: object) -> dict:
+    config: dict = {
+        CONF_COLUMNS: [_column()],
+        CONF_MIN_FREE_BYTES: 32 * 1024,
         CONF_MAX_FILE_SIZE: 224 * 1024,
     }
-    config.update(overrides)
+    config.update(kwargs)
     return config
+
+
+def test_validate_config_accepts_a_fitting_budget() -> None:
+    config = _config()
+    assert _validate_config(config) is config
+
+
+def test_validate_config_rejects_duplicate_column_names() -> None:
+    config = _config(columns=[_column("value"), _column("value")])
+    with pytest.raises(cv.Invalid, match="duplicate column name"):
+        _validate_config(config)
+
+
+def test_validate_config_rejects_a_file_budget_without_a_record() -> None:
+    assert _validate_config(_config(**{CONF_MAX_FILE_SIZE: 4096}))
+    with pytest.raises(cv.Invalid, match="at least 4KB"):
+        _validate_config(_config(**{CONF_MAX_FILE_SIZE: 4095}))
+
+
+def test_validate_config_rejects_zero_scale_factor() -> None:
+    config = _config(columns=[_column(scale_factor=0.0)])
+    with pytest.raises(cv.Invalid, match="scale_factor must not be 0"):
+        _validate_config(config)
+
+
+def _final_validate_with_hub(
+    hub: dict, platform: dict, source: dict | None = None, nested: bool = False
+) -> None:
+    """Run the sensor final validation with the column's source sensor declared."""
+    entry = {CONF_ID: core.ID("source"), **(source or {})}
+    full = Config()
+    full[DOMAIN] = hub
+    if nested:
+        full["sensor"] = [{"humidity": entry}]
+        path = ["sensor", 0, "humidity", CONF_ID]
+    else:
+        full["sensor"] = [entry]
+        path = ["sensor", 0, CONF_ID]
+    full.declare_ids.append((entry[CONF_ID], path))
+    token = fv.full_config.set(full)
+    try:
+        _sensor_final_validate(platform)
+    finally:
+        fv.full_config.reset(token)
+
+
+@pytest.mark.parametrize("key", [CONF_AVERAGE, CONF_MIN])
+def test_sensor_platform_requires_a_clock_for_aggregates(key: str) -> None:
+    platform = {CONF_COLUMNS: [{CONF_COLUMN: "value", key: {}}]}
+    with pytest.raises(cv.Invalid, match="need a time source"):
+        _final_validate_with_hub(_config(), platform)
+    # With a clock the same columns are accepted.
+    _final_validate_with_hub(_config(**{CONF_TIME_ID: "clock"}), platform)
+
+
+def test_sensor_platform_rejects_an_unknown_column() -> None:
+    platform = {CONF_COLUMNS: [{CONF_COLUMN: "missing", CONF_AVERAGE: {}}]}
+    with pytest.raises(cv.Invalid, match="'missing' is not a tsdb column"):
+        _final_validate_with_hub(_config(**{CONF_TIME_ID: "clock"}), platform)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_aggregate_takes_the_source_unit_and_device_class(nested: bool) -> None:
+    platform = {CONF_COLUMNS: [{CONF_COLUMN: "value", CONF_AVERAGE: {}, CONF_MIN: {}}]}
+    source = {
+        CONF_UNIT_OF_MEASUREMENT: "ppm",
+        CONF_DEVICE_CLASS: "carbon_dioxide",
+    }
+    _final_validate_with_hub(
+        _config(**{CONF_TIME_ID: "clock"}), platform, source, nested
+    )
+    for key in (CONF_AVERAGE, CONF_MIN):
+        aggregate = platform[CONF_COLUMNS][0][key]
+        assert aggregate[CONF_UNIT_OF_MEASUREMENT] == "ppm"
+        assert aggregate[CONF_DEVICE_CLASS] == "carbon_dioxide"
+
+
+def test_aggregate_keeps_its_own_metadata() -> None:
+    platform = {
+        CONF_COLUMNS: [
+            {
+                CONF_COLUMN: "value",
+                CONF_AVERAGE: {CONF_UNIT_OF_MEASUREMENT: "ppb"},
+            }
+        ]
+    }
+    source = {
+        CONF_UNIT_OF_MEASUREMENT: "ppm",
+        CONF_DEVICE_CLASS: "carbon_dioxide",
+    }
+    _final_validate_with_hub(_config(**{CONF_TIME_ID: "clock"}), platform, source)
+    aggregate = platform[CONF_COLUMNS][0][CONF_AVERAGE]
+    assert aggregate[CONF_UNIT_OF_MEASUREMENT] == "ppb"
+    assert aggregate[CONF_DEVICE_CLASS] == "carbon_dioxide"
+
+
+def test_aggregate_can_clear_the_source_metadata() -> None:
+    empty = {CONF_UNIT_OF_MEASUREMENT: "", CONF_DEVICE_CLASS: ""}
+    platform = {CONF_COLUMNS: [{CONF_COLUMN: "value", CONF_AVERAGE: dict(empty)}]}
+    source = {
+        CONF_UNIT_OF_MEASUREMENT: "ppm",
+        CONF_DEVICE_CLASS: "carbon_dioxide",
+    }
+    _final_validate_with_hub(_config(**{CONF_TIME_ID: "clock"}), platform, source)
+    assert platform[CONF_COLUMNS][0][CONF_AVERAGE] == empty
+
+
+def test_aggregate_of_a_source_without_metadata_gets_none() -> None:
+    platform = {CONF_COLUMNS: [{CONF_COLUMN: "value", CONF_AVERAGE: {}}]}
+    _final_validate_with_hub(_config(**{CONF_TIME_ID: "clock"}), platform)
+    assert platform[CONF_COLUMNS][0][CONF_AVERAGE] == {}
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
@@ -116,31 +307,24 @@ def test_validate_config_rejects_non_finite_offset(bad: float) -> None:
         _validate_config(_config(columns=[_column(offset=bad)]))
 
 
-def test_validate_config_rejects_a_file_budget_without_a_record() -> None:
-    assert _validate_config(_config(max_file_size=4096))
-    with pytest.raises(cv.Invalid, match="at least 4KB"):
-        _validate_config(_config(max_file_size=4095))
-
-
-def test_validate_config_rejects_zero_scale_factor() -> None:
-    with pytest.raises(cv.Invalid, match="scale_factor must not be 0"):
-        _validate_config(_config(columns=[_column(scale_factor=0.0)]))
-
-
-def test_validate_config_rejects_duplicate_column_names() -> None:
-    with pytest.raises(cv.Invalid, match="duplicate column name"):
-        _validate_config(_config(columns=[_column("a"), _column("a")]))
-
-
 def test_validate_config_accepts_finite_boundaries() -> None:
     config = _config(columns=[_column(scale_factor=1e300, offset=-1e300)])
     assert _validate_config(config) is config
 
 
-def test_validate_config_limits_column_names_by_utf8_bytes() -> None:
-    assert _validate_config(_config(columns=[_column("é" * 15 + "A")]))
-    with pytest.raises(cv.Invalid, match="longer than 31 bytes"):
-        _validate_config(_config(columns=[_column("é" * 16)]))
+@pytest.mark.parametrize("value", ["internal", "auto", "AUTO"])
+def test_validate_memory_accepts_modes(value: str) -> None:
+    assert _validate_memory(value) == value.lower()
+
+
+def test_validate_memory_rejects_unknown_mode() -> None:
+    with pytest.raises(cv.Invalid):
+        _validate_memory("sdram")
+
+
+def test_validate_memory_requires_the_psram_component() -> None:
+    with pytest.raises(cv.Invalid, match="requires component psram"):
+        _validate_memory("psram")
 
 
 def test_idf_manifest_declares_the_engine_versions() -> None:
