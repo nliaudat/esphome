@@ -28,6 +28,7 @@ tsdb:
   recreate_on_schema_change: true
   paged_allocation: true
   page_size: 4KB
+  dump_rows: 120
   columns:
     - sensor: tsdb_temperature
       name: temperature
@@ -38,6 +39,30 @@ tsdb:
       offset: 0.0
 
 sensor:
+  - platform: tsdb
+    tsdb_id: tsdb_test
+    records:
+      name: TSDB records
+    used:
+      name: TSDB used
+    free:
+      name: TSDB free
+    oldest_age:
+      name: TSDB oldest record age
+    newest_age:
+      name: TSDB newest record age
+    evictions:
+      name: TSDB evictions
+    errors:
+      name: TSDB errors
+    columns:
+      - column: temperature
+        average:
+          name: TSDB temperature average
+        min:
+          name: TSDB temperature min
+        max:
+          name: TSDB temperature max
   - platform: template
     id: tsdb_temperature
     name: TSDB temperature
@@ -49,7 +74,24 @@ sensor:
     lambda: return 48.0f;
     update_interval: 60s
 
+text_sensor:
+  - platform: tsdb
+    tsdb_id: tsdb_test
+    log:
+      name: TSDB log
+
 time:
   - platform: sntp
     id: tsdb_time
     timezone: UTC
+
+# Exercise the tsdb actions; the interval is long enough never to fire.
+interval:
+  - interval: 24h
+    then:
+      - tsdb.flush:
+          id: tsdb_test
+      - tsdb.dump:
+          id: tsdb_test
+      - tsdb.clear:
+          id: tsdb_test

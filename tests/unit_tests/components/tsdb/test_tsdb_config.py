@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from esphome import core
 import esphome.components
 from esphome.components import tsdb
 from esphome.components.filesystem import CONF_FILESYSTEM_ID
@@ -19,17 +20,32 @@ from esphome.components.tsdb import (
     CONF_OFFSET,
     CONF_SCALE_FACTOR,
     CONF_SENSOR,
+    DOMAIN,
     IDF_COMPONENTS,
     _final_validate,
     _validate_buffer_pool_size,
+    _validate_column_name,
     _validate_config,
     _validate_file_name,
     _validate_memory,
     _validate_min_free_bytes,
     _validate_size,
 )
+from esphome.components.tsdb.sensor import (
+    CONF_AVERAGE,
+    CONF_COLUMN,
+    CONF_MIN,
+    _final_validate as _sensor_final_validate,
+)
+from esphome.config import Config
 import esphome.config_validation as cv
-from esphome.const import CONF_TIME
+from esphome.const import (
+    CONF_DEVICE_CLASS,
+    CONF_ID,
+    CONF_TIME,
+    CONF_TIME_ID,
+    CONF_UNIT_OF_MEASUREMENT,
+)
 import esphome.final_validate as fv
 
 
@@ -92,6 +108,16 @@ def test_validate_file_name_limits_utf8_bytes() -> None:
 
 def test_validate_file_name_accepts_plain() -> None:
     assert _validate_file_name("history.tsdb") == "history.tsdb"
+
+
+@pytest.mark.parametrize("name", ["a,b", 'a"b', "a\nb", "a\rb"])
+def test_validate_column_name_rejects_csv_specials(name: str) -> None:
+    with pytest.raises(cv.Invalid, match="comma, a double quote or a line break"):
+        _validate_column_name(name)
+
+
+def test_validate_column_name_accepts_plain() -> None:
+    assert _validate_column_name("temperature") == "temperature"
 
 
 def test_validate_min_free_bytes_allows_zero() -> None:
@@ -174,6 +200,108 @@ def test_validate_config_rejects_zero_scale_factor() -> None:
     config = _config(columns=[_column(scale_factor=0.0)])
     with pytest.raises(cv.Invalid, match="scale_factor must not be 0"):
         _validate_config(config)
+
+
+def _final_validate_with_hub(
+    hub: dict, platform: dict, source: dict | None = None, nested: bool = False
+) -> None:
+    """Run the sensor final validation with the column's source sensor declared."""
+    entry = {CONF_ID: core.ID("source"), **(source or {})}
+    full = Config()
+    full[DOMAIN] = hub
+    if nested:
+        full["sensor"] = [{"humidity": entry}]
+        path = ["sensor", 0, "humidity", CONF_ID]
+    else:
+        full["sensor"] = [entry]
+        path = ["sensor", 0, CONF_ID]
+    full.declare_ids.append((entry[CONF_ID], path))
+    token = fv.full_config.set(full)
+    try:
+        _sensor_final_validate(platform)
+    finally:
+        fv.full_config.reset(token)
+
+
+@pytest.mark.parametrize("key", [CONF_AVERAGE, CONF_MIN])
+def test_sensor_platform_requires_a_clock_for_aggregates(key: str) -> None:
+    platform = {CONF_COLUMNS: [{CONF_COLUMN: "value", key: {}}]}
+    with pytest.raises(cv.Invalid, match="need a time source"):
+        _final_validate_with_hub(_config(), platform)
+    # With a clock the same columns are accepted.
+    _final_validate_with_hub(_config(**{CONF_TIME_ID: "clock"}), platform)
+
+
+def test_sensor_platform_rejects_an_unknown_column() -> None:
+    platform = {CONF_COLUMNS: [{CONF_COLUMN: "missing", CONF_AVERAGE: {}}]}
+    with pytest.raises(cv.Invalid, match="'missing' is not a tsdb column"):
+        _final_validate_with_hub(_config(**{CONF_TIME_ID: "clock"}), platform)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_aggregate_takes_the_source_unit_and_device_class(nested: bool) -> None:
+    platform = {CONF_COLUMNS: [{CONF_COLUMN: "value", CONF_AVERAGE: {}, CONF_MIN: {}}]}
+    source = {
+        CONF_UNIT_OF_MEASUREMENT: "ppm",
+        CONF_DEVICE_CLASS: "carbon_dioxide",
+    }
+    _final_validate_with_hub(
+        _config(**{CONF_TIME_ID: "clock"}), platform, source, nested
+    )
+    for key in (CONF_AVERAGE, CONF_MIN):
+        aggregate = platform[CONF_COLUMNS][0][key]
+        assert aggregate[CONF_UNIT_OF_MEASUREMENT] == "ppm"
+        assert aggregate[CONF_DEVICE_CLASS] == "carbon_dioxide"
+
+
+def test_aggregate_keeps_its_own_metadata() -> None:
+    platform = {
+        CONF_COLUMNS: [
+            {
+                CONF_COLUMN: "value",
+                CONF_AVERAGE: {CONF_UNIT_OF_MEASUREMENT: "ppb"},
+            }
+        ]
+    }
+    source = {
+        CONF_UNIT_OF_MEASUREMENT: "ppm",
+        CONF_DEVICE_CLASS: "carbon_dioxide",
+    }
+    _final_validate_with_hub(_config(**{CONF_TIME_ID: "clock"}), platform, source)
+    aggregate = platform[CONF_COLUMNS][0][CONF_AVERAGE]
+    assert aggregate[CONF_UNIT_OF_MEASUREMENT] == "ppb"
+    assert aggregate[CONF_DEVICE_CLASS] == "carbon_dioxide"
+
+
+def test_aggregate_can_clear_the_source_metadata() -> None:
+    empty = {CONF_UNIT_OF_MEASUREMENT: "", CONF_DEVICE_CLASS: ""}
+    platform = {CONF_COLUMNS: [{CONF_COLUMN: "value", CONF_AVERAGE: dict(empty)}]}
+    source = {
+        CONF_UNIT_OF_MEASUREMENT: "ppm",
+        CONF_DEVICE_CLASS: "carbon_dioxide",
+    }
+    _final_validate_with_hub(_config(**{CONF_TIME_ID: "clock"}), platform, source)
+    assert platform[CONF_COLUMNS][0][CONF_AVERAGE] == empty
+
+
+def test_aggregate_of_a_source_without_metadata_gets_none() -> None:
+    platform = {CONF_COLUMNS: [{CONF_COLUMN: "value", CONF_AVERAGE: {}}]}
+    _final_validate_with_hub(_config(**{CONF_TIME_ID: "clock"}), platform)
+    assert platform[CONF_COLUMNS][0][CONF_AVERAGE] == {}
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [{"records": {}}, {CONF_COLUMNS: [{CONF_COLUMN: "value", CONF_AVERAGE: {}}]}],
+)
+def test_sensor_platform_rejects_a_second_sensor_for_one_value(entry: dict) -> None:
+    platform = {"platform": DOMAIN, **entry}
+    token = fv.full_config.set({"sensor": [platform, dict(platform)]})
+    try:
+        with pytest.raises(cv.Invalid, match="configured more than once"):
+            _sensor_final_validate(platform)
+    finally:
+        fv.full_config.reset(token)
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])

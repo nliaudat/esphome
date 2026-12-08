@@ -3,6 +3,7 @@
 import math
 import re
 
+from esphome import automation
 import esphome.codegen as cg
 from esphome.components import filesystem, sensor
 from esphome.components.const import CONF_COLUMNS
@@ -29,14 +30,17 @@ from esphome.const import (
     CONF_ID,
     CONF_NAME,
     CONF_OFFSET,
+    CONF_PLATFORM,
     CONF_SENSOR,
     CONF_TIME,
     CONF_TIME_ID,
     Framework,
 )
+from esphome.core import CORE
 import esphome.final_validate as fv
 from esphome.types import ConfigType
 
+AUTO_LOAD = ["sensor"]
 CODEOWNERS = ["@nliaudat"]
 DEPENDENCIES = ["esp32", "filesystem"]
 DOMAIN = "tsdb"
@@ -83,6 +87,9 @@ CONF_MIN_FREE_BYTES = "min_free_bytes"
 CONF_REQUIRE_TIME = "require_time"
 CONF_ON_MISSING = "on_missing"
 CONF_SCALE_FACTOR = "scale_factor"
+CONF_AGGREGATE_WINDOW = "aggregate_window"
+CONF_AGGREGATE_INTERVAL = "aggregate_interval"
+CONF_DUMP_ROWS = "dump_rows"
 CONF_TSDB_ID = "tsdb_id"
 
 MEMORY_MODES = MemoryMode.options("internal", "psram", "auto", prefix="MEMORY_")
@@ -135,6 +142,16 @@ def _validate_file_name(value: str) -> str:
     # tsdb.cpp builds the path in a fixed buffer, so the limit is bytes, not characters.
     if len(value.encode()) > FILE_NAME_MAX_BYTES:
         raise cv.Invalid(f"file is longer than {FILE_NAME_MAX_BYTES} bytes: '{value}'")
+    return value
+
+
+def _validate_column_name(value: str) -> str:
+    # The name is written into the CSV header, so a separator or a line break would
+    # split it into extra columns the records do not have.
+    if any(character in value for character in ',"\n\r'):
+        raise cv.Invalid(
+            "column name must not contain a comma, a double quote or a line break"
+        )
     return value
 
 
@@ -212,6 +229,7 @@ COLUMN_SCHEMA = cv.Schema(
         cv.Required(CONF_NAME): cv.All(
             cv.string_strict,
             cv.Length(min=1, max=TSDB_MAX_NAME_LENGTH),
+            _validate_column_name,
         ),
         cv.Optional(CONF_SCALE_FACTOR, default=1.0): cv.float_,
         cv.Optional(CONF_OFFSET, default=0.0): cv.float_,
@@ -269,6 +287,14 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_ON_MISSING, default="skip"): cv.one_of(
                 *MISSING_POLICIES, lower=True
             ),
+            cv.Optional(
+                CONF_AGGREGATE_WINDOW, default="1h"
+            ): cv.positive_time_period_seconds,
+            cv.Optional(
+                CONF_AGGREGATE_INTERVAL, default="5min"
+            ): cv.positive_time_period_milliseconds,
+            # No default: setting it also compiles the dump in for lambda users.
+            cv.Optional(CONF_DUMP_ROWS): cv.int_range(min=1, max=1000),
             cv.Required(CONF_COLUMNS): cv.All(
                 cv.ensure_list(COLUMN_SCHEMA),
                 cv.Length(min=1, max=TSDB_MAX_BASE_PARAMS),
@@ -278,6 +304,19 @@ CONFIG_SCHEMA = cv.All(
     .extend(filesystem.FILESYSTEM_ID_SCHEMA)
     .extend(cv.polling_component_schema("60s")),
     _validate_config,
+)
+
+# Actions target the hub by id: `tsdb.flush: tsdb1`.
+TSDB_ACTION_SCHEMA = cv.Schema({cv.Required(CONF_ID): cv.use_id(TsdbComponent)})
+
+automation.register_apply_action(
+    "tsdb.flush", TSDB_ACTION_SCHEMA, automation.ApplyCall("request_flush()")
+)
+automation.register_apply_action(
+    "tsdb.dump", TSDB_ACTION_SCHEMA, automation.ApplyCall("request_dump()")
+)
+automation.register_apply_action(
+    "tsdb.clear", TSDB_ACTION_SCHEMA, automation.ApplyCall("request_clear()")
 )
 
 
@@ -296,6 +335,26 @@ def _final_validate(config: ConfigType) -> None:
 
 
 FINAL_VALIDATE_SCHEMA = _final_validate
+
+
+def _contains_key(node: object, key: str) -> bool:
+    """Whether the validated configuration holds `key` anywhere, as an action name does."""
+    if isinstance(node, dict):
+        return key in node or any(_contains_key(value, key) for value in node.values())
+    if isinstance(node, list):
+        return any(_contains_key(item, key) for item in node)
+    return False
+
+
+def _uses_aggregates() -> bool:
+    """Whether a tsdb sensor platform asks for an average, minimum or maximum."""
+    return any(
+        key in column
+        for entry in CORE.config.get(CONF_SENSOR, [])
+        if entry.get(CONF_PLATFORM) == DOMAIN
+        for column in entry.get(CONF_COLUMNS, [])
+        for key in ("average", "min", "max")
+    )
 
 
 async def to_code(config: ConfigType) -> None:
@@ -319,6 +378,14 @@ async def to_code(config: ConfigType) -> None:
     cg.add(var.set_min_free_bytes(config[CONF_MIN_FREE_BYTES]))
     cg.add(var.set_require_time(config[CONF_REQUIRE_TIME]))
     cg.add(var.set_missing_policy(MISSING_POLICIES[config[CONF_ON_MISSING]]))
+    if _uses_aggregates():
+        cg.add_define("USE_TSDB_AGGREGATES")
+        cg.add(var.set_aggregate_window(config[CONF_AGGREGATE_WINDOW]))
+        cg.add(var.set_aggregate_interval(config[CONF_AGGREGATE_INTERVAL]))
+    if CONF_DUMP_ROWS in config or _contains_key(CORE.config, "tsdb.dump"):
+        cg.add_define("USE_TSDB_DUMP")
+        if (dump_rows := config.get(CONF_DUMP_ROWS)) is not None:
+            cg.add(var.set_dump_rows(dump_rows))
     if CONF_TIME_ID in config:
         cg.add(var.set_time_source(await cg.get_variable(config[CONF_TIME_ID])))
 

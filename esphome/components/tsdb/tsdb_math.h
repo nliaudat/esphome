@@ -92,6 +92,10 @@ inline uint32_t sidecar_slot_seq(const uint8_t *buffer, size_t length) {
   return seq;
 }
 
+// Schema limits, mirrored from TSDB_MAX_BASE_PARAMS and TSDB_MAX_NAME_LENGTH in __init__.py.
+static constexpr uint32_t MAX_BASE_PARAMS = 16;
+static constexpr uint32_t MAX_NAME_LENGTH = 31;
+
 inline bool is_missing(float value) { return !std::isfinite(value); }
 constexpr bool is_valid_timestamp(uint32_t timestamp) { return timestamp >= MIN_VALID_TIMESTAMP; }
 constexpr uint32_t record_bytes(uint32_t columns) { return TIMESTAMP_BYTES + COLUMN_BYTES * columns; }
@@ -161,6 +165,58 @@ inline double decode(int16_t raw, double scale, double offset = 0.0) {
   if (raw == RAW_UNKNOWN || scale == 0.0)
     return std::numeric_limits<double>::quiet_NaN();
   return (static_cast<double>(raw) - offset) / scale;
+}
+
+// Average, minimum and maximum over decoded samples. Decoding before comparing keeps
+// the order right on a negative scale, and the unknown sentinel is not a sample.
+class Aggregate {
+ public:
+  void add_raw(int16_t raw, double scale, double offset = 0.0) {
+    if (raw == RAW_UNKNOWN)
+      return;
+    const double value = decode(raw, scale, offset);
+    if (this->count_ == 0) {
+      this->min_ = value;
+      this->max_ = value;
+    } else {
+      this->min_ = std::min(this->min_, value);
+      this->max_ = std::max(this->max_, value);
+    }
+    this->sum_ += value;
+    this->count_++;
+  }
+
+  uint32_t count() const { return this->count_; }
+  double average() const {
+    return this->count_ == 0 ? std::numeric_limits<double>::quiet_NaN() : this->sum_ / this->count_;
+  }
+  double min() const { return this->count_ == 0 ? std::numeric_limits<double>::quiet_NaN() : this->min_; }
+  double max() const { return this->count_ == 0 ? std::numeric_limits<double>::quiet_NaN() : this->max_; }
+
+ protected:
+  double sum_{0.0};
+  double min_{0.0};
+  double max_{0.0};
+  uint32_t count_{0};
+};
+
+// Start of a "newest rows" CSV window: rows intervals back from newest with margin.
+constexpr uint32_t dump_window_start(uint32_t newest, uint32_t oldest, uint32_t rows, uint32_t interval_seconds,
+                                     uint32_t margin = 2) {
+  const uint64_t span = static_cast<uint64_t>(rows) * interval_seconds * margin;
+  const uint64_t start = span < newest ? static_cast<uint64_t>(newest) - span : 1;
+  const uint32_t floor = oldest != 0 ? oldest : 1;
+  return start > floor ? static_cast<uint32_t>(start) : floor;
+}
+
+// Rows to skip in an over-provisioned window to keep the newest rows.
+constexpr uint32_t dump_skip(uint32_t window_records, uint32_t rows) {
+  return window_records > rows ? window_records - rows : 0;
+}
+
+// True when a short window must widen to the whole history (gap case).
+constexpr bool dump_needs_widening(uint32_t window_records, uint32_t rows, uint32_t start, uint32_t oldest) {
+  return window_records < rows && start > (oldest != 0 ? oldest : 1);
 }
 
 }  // namespace esphome::tsdb::tsdbmath

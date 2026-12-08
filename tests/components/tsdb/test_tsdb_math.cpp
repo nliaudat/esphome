@@ -150,6 +150,41 @@ TEST(TsdbMath, StoredColumnsReadsOnlyAValidHeader) {
   EXPECT_EQ(tsdbmath::stored_columns(buffer, sizeof(buffer)), 0u);
 }
 
+TEST(TsdbMath, AggregateSkipsTheUnknownSentinel) {
+  tsdbmath::Aggregate aggregate;
+  EXPECT_TRUE(std::isnan(aggregate.average()));
+  EXPECT_TRUE(std::isnan(aggregate.min()));
+  EXPECT_TRUE(std::isnan(aggregate.max()));
+  aggregate.add_raw(tsdbmath::RAW_UNKNOWN, 1.0);
+  EXPECT_EQ(aggregate.count(), 0u);
+  aggregate.add_raw(tsdbmath::encode(21.4, 10.0), 10.0);
+  EXPECT_DOUBLE_EQ(aggregate.average(), 21.4);
+  aggregate.add_raw(tsdbmath::RAW_UNKNOWN, 1.0);
+  aggregate.add_raw(tsdbmath::encode(10.0, 10.0), 10.0);
+  EXPECT_EQ(aggregate.count(), 2u);
+  EXPECT_NEAR(aggregate.average(), 15.7, 1e-9);
+  EXPECT_DOUBLE_EQ(aggregate.min(), 10.0);
+  EXPECT_DOUBLE_EQ(aggregate.max(), 21.4);
+}
+
+// Encoded values sort backwards on a negative scale, so min and max must come from
+// the decoded values rather than from the raw codes the engine compares.
+TEST(TsdbMath, AggregateKeepsOrderOnANegativeScale) {
+  tsdbmath::Aggregate aggregate;
+  aggregate.add_raw(tsdbmath::encode(10.0, -1.0), -1.0);
+  aggregate.add_raw(tsdbmath::encode(20.0, -1.0), -1.0);
+  EXPECT_DOUBLE_EQ(aggregate.min(), 10.0);
+  EXPECT_DOUBLE_EQ(aggregate.max(), 20.0);
+  EXPECT_NEAR(aggregate.average(), 15.0, 1e-9);
+}
+
+TEST(TsdbMath, AggregateAppliesTheOffset) {
+  tsdbmath::Aggregate aggregate;
+  aggregate.add_raw(tsdbmath::encode(21.4, 100.0, -40.0), 100.0, -40.0);
+  EXPECT_NEAR(aggregate.average(), 21.4, 1e-9);
+  EXPECT_NEAR(aggregate.min(), 21.4, 1e-9);
+}
+
 TEST(TsdbMath, Crc32MatchesTheReferenceVector) {
   const uint8_t data[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
   EXPECT_EQ(crc32(0, data, sizeof(data)), 0xCBF43926u);
@@ -199,6 +234,30 @@ TEST(TsdbMath, SidecarSlotValidatesTheSecondFormat) {
   EXPECT_EQ(tsdbmath::sidecar_slot_seq(slot, sizeof(slot)), 9u);
   put_u32_le(slot, 0);
   EXPECT_EQ(tsdbmath::sidecar_slot_seq(slot, sizeof(slot)), 0u);
+}
+
+TEST(TsdbMath, DumpWindowStartKeepsTheNewestRows) {
+  // rows * interval * margin back from the newest record.
+  EXPECT_EQ(tsdbmath::dump_window_start(10000, 100, 10, 60), 10000u - 10u * 60u * 2u);
+  // Never starts before the oldest record.
+  EXPECT_EQ(tsdbmath::dump_window_start(10000, 9900, 10, 60), 9900u);
+  // An empty history floors at 1.
+  EXPECT_EQ(tsdbmath::dump_window_start(100, 0, 10, 60), 1u);
+}
+
+TEST(TsdbMath, DumpSkipKeepsOnlyTheNewestRows) {
+  EXPECT_EQ(tsdbmath::dump_skip(500, 60), 440u);
+  EXPECT_EQ(tsdbmath::dump_skip(60, 60), 0u);
+  EXPECT_EQ(tsdbmath::dump_skip(10, 60), 0u);
+}
+
+TEST(TsdbMath, DumpNeedsWideningOnlyAboveTheOldestRecord) {
+  // A short window above the oldest record is widened to the whole history.
+  EXPECT_TRUE(tsdbmath::dump_needs_widening(10, 60, 5000, 100));
+  // A short window that already starts at the oldest record is the whole history.
+  EXPECT_FALSE(tsdbmath::dump_needs_widening(10, 60, 100, 100));
+  // Enough records need no widening.
+  EXPECT_FALSE(tsdbmath::dump_needs_widening(60, 60, 5000, 100));
 }
 
 }  // namespace esphome::tsdb::testing
