@@ -21,9 +21,13 @@ tsdb:
   id: tsdb_test
   filesystem_id: tsdb_fs
   max_file_size: 16KB
+  min_free_bytes: 4KB
   time_id: tsdb_time
   file: history.tsdb
   on_missing: sentinel
+  recreate_on_schema_change: true
+  paged_allocation: true
+  page_size: 4KB
   columns:
     - sensor: tsdb_temperature
       name: temperature

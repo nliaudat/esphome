@@ -128,6 +128,28 @@ TEST(TsdbMath, DecodeUnknownAndInvalidScale) {
   EXPECT_DOUBLE_EQ(tsdbmath::decode(123, 1.0), 123.0);
 }
 
+TEST(TsdbMath, StoredColumnsReadsOnlyAValidHeader) {
+  uint8_t buffer[16] = {};
+  buffer[0] = static_cast<uint8_t>(tsdbmath::FILE_MAGIC & 0xFF);
+  buffer[1] = static_cast<uint8_t>((tsdbmath::FILE_MAGIC >> 8) & 0xFF);
+  buffer[2] = static_cast<uint8_t>((tsdbmath::FILE_MAGIC >> 16) & 0xFF);
+  buffer[3] = static_cast<uint8_t>((tsdbmath::FILE_MAGIC >> 24) & 0xFF);
+  buffer[tsdbmath::HEADER_COLUMNS_OFFSET] = 4;
+  EXPECT_EQ(tsdbmath::stored_columns(buffer, sizeof(buffer)), 4u);
+  EXPECT_EQ(tsdbmath::stored_columns(nullptr, sizeof(buffer)), 0u);
+  // Too short to hold the column count.
+  EXPECT_EQ(tsdbmath::stored_columns(buffer, tsdbmath::HEADER_COLUMNS_OFFSET), 0u);
+  // A foreign magic must never authorize deleting the file.
+  buffer[0] ^= 0xFF;
+  EXPECT_EQ(tsdbmath::stored_columns(buffer, sizeof(buffer)), 0u);
+  buffer[0] ^= 0xFF;
+  // Zero, or more columns than the engine supports.
+  buffer[tsdbmath::HEADER_COLUMNS_OFFSET] = 0;
+  EXPECT_EQ(tsdbmath::stored_columns(buffer, sizeof(buffer)), 0u);
+  buffer[tsdbmath::HEADER_COLUMNS_OFFSET] = static_cast<uint8_t>(tsdbmath::MAX_COLUMNS + 1);
+  EXPECT_EQ(tsdbmath::stored_columns(buffer, sizeof(buffer)), 0u);
+}
+
 TEST(TsdbMath, Crc32MatchesTheReferenceVector) {
   const uint8_t data[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
   EXPECT_EQ(crc32(0, data, sizeof(data)), 0xCBF43926u);

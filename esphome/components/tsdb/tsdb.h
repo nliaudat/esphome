@@ -30,6 +30,14 @@ namespace esphome::tsdb {
 static constexpr size_t PATH_BUFFER_SIZE = 128;
 using PathBuffer = std::array<char, PATH_BUFFER_SIZE>;
 
+// Result of the header inspection done before tsdb_open(), which unlinks a file it
+// cannot read before any schema check.
+enum class HistoryState : uint8_t {
+  HISTORY_STATE_MISSING = 0,
+  HISTORY_STATE_READABLE = 1,
+  HISTORY_STATE_UNREADABLE = 2,
+};
+
 // What the storage task is asked to do: every one of these can rewrite most of the file.
 enum class StorageJob : uint8_t {
   STORAGE_JOB_WRITE = 0,
@@ -67,10 +75,15 @@ class TsdbComponent final : public PollingComponent {
 
   void set_file(const char *file) { this->file_ = StringRef(file); }
   void set_filesystem(filesystem::Filesystem *fs) { this->filesystem_ = fs; }
+  void set_recreate_on_schema_change(bool recreate) { this->recreate_on_schema_change_ = recreate; }
   void set_max_file_size(uint32_t bytes) { this->max_file_size_ = bytes; }
   void set_index_stride(uint32_t stride) { this->index_stride_ = stride; }
   void set_buffer_pool_size(uint32_t bytes) { this->buffer_pool_size_ = bytes; }
+  void set_memory_mode(tsdbmath::MemoryMode mode) { this->memory_mode_ = mode; }
+  void set_paged_allocation(bool paged) { this->paged_allocation_ = paged; }
+  void set_page_size(uint32_t bytes) { this->page_size_ = bytes; }
   void set_sync_interval(uint32_t ms) { this->sync_interval_ = ms; }
+  void set_min_free_bytes(uint32_t bytes) { this->min_free_bytes_ = bytes; }
   void set_require_time(bool require) { this->require_time_ = require; }
   void set_missing_policy(tsdbmath::MissingPolicy policy) { this->missing_policy_ = policy; }
 #ifdef USE_TIME
@@ -83,6 +96,8 @@ class TsdbComponent final : public PollingComponent {
  protected:
   bool check_filesystem_();
   bool open_database_();
+  HistoryState inspect_history_(const char *path, const LogString **reason) const;
+  void log_init_failure_();
   void close_database_();
   void invalidate_database_(const LogString *reason);
   void reopen_if_lost_();
@@ -103,11 +118,16 @@ class TsdbComponent final : public PollingComponent {
            static_cast<uint8_t>(StorageState::STORAGE_STATE_IDLE);
   }
   static void storage_task_fn(void *arg);
+  bool saved_names_match_() const;
+  bool encoding_matches_(bool *unreadable) const;
+  bool schema_matches_(bool *unreadable) const;
   PathBuffer format_path_() const;
+  bool remove_sidecars_();
   bool sidecar_advanced_();
   uint32_t newest_sidecar_seq_on_disk_() const;
   bool read_disk_header_(tsdb_header_t *header) const;
   bool folded_header_matches_();
+  static uint64_t free_space_probe();
 
   // Sized by TSDB_COLUMN_COUNT, emitted by the Python config; defines.h covers static analysis.
   StaticVector<TsdbColumn, TSDB_COLUMN_COUNT> columns_;
@@ -121,7 +141,9 @@ class TsdbComponent final : public PollingComponent {
   uint32_t max_file_size_{224 * 1024};
   uint32_t index_stride_{tsdbmath::INDEX_DEFAULT_STRIDE};
   uint32_t buffer_pool_size_{4096};
+  uint32_t page_size_{2048};
   uint32_t sync_interval_{60000};
+  uint32_t min_free_bytes_{32768};
   uint32_t last_reopen_{0};
   uint32_t last_sync_{0};
   uint32_t last_timestamp_{0};
@@ -148,15 +170,18 @@ class TsdbComponent final : public PollingComponent {
 
   std::atomic<uint8_t> storage_state_{static_cast<uint8_t>(StorageState::STORAGE_STATE_IDLE)};
   StorageJob job_{StorageJob::STORAGE_JOB_WRITE};
+  tsdbmath::MemoryMode memory_mode_{tsdbmath::MEMORY_AUTO};
   tsdbmath::MissingPolicy missing_policy_{tsdbmath::MISSING_SKIP};
+  bool recreate_on_schema_change_{false};
   bool require_time_{true};
+  bool paged_allocation_{false};
   bool db_lost_{false};
   bool dirty_{false};
   bool warned_time_{false};
   // Whether the job's result reached the flash: the engine does not report every failed write.
   bool job_durable_{false};
   bool shutting_down_{false};
-  // Raised by a failed sync and cleared only by the next successful one.
+  // Raised by a failed sync and cleared by the next one, never by a successful write.
   bool sync_failed_{false};
 };
 

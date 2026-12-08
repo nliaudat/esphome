@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cinttypes>
 #include <cmath>
 #include <cstddef>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <ctime>
 #include <sys/stat.h>
+#include <vector>
 
 #include "esphome/components/filesystem/vfs.h"
 #include "esphome/core/application.h"
@@ -19,6 +21,7 @@
 #include "esphome/core/log.h"
 
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_task_wdt.h"
 #include "esp_tsdb.h"
 
@@ -29,8 +32,12 @@ ESPHOME_LOG_TAG(TAG, "tsdb");
 // Room a copy-on-write filesystem needs for its own metadata while the history is rewritten.
 static constexpr uint64_t FILESYSTEM_RESERVED_BYTES = 16 * 1024;
 static constexpr uint32_t DROP_LOG_EVERY = 10;
+// Rate limit for the free space probe failures.
+static constexpr uint32_t PROBE_LOG_EVERY = 100;
 // The engine keeps its durable header slots beside the database, in two layouts.
 static constexpr const char *const SIDECAR_SUFFIXES[] = {".h0", ".h1", ".d/h0", ".d/h1"};
+// Beside the database: the scale_factor and offset of every column.
+static constexpr const char *const ENCODING_SUFFIX = ".enc";
 // A shutdown gives up on a storage job that does not finish in this time.
 static constexpr uint32_t SHUTDOWN_JOB_TIMEOUT_MS = 30000;
 static constexpr uint32_t REOPEN_RETRY_MS = 300000;
@@ -38,6 +45,30 @@ static constexpr uint32_t REOPEN_RETRY_MS = 300000;
 // littlefs calls.
 static constexpr uint32_t STORAGE_TASK_STACK_SIZE = 8192;
 static constexpr UBaseType_t STORAGE_TASK_PRIORITY = 1;
+
+// dump_config() names, indexed by the tsdbmath enums (last entry is the fallback).
+PROGMEM_STRING_TABLE(MissingPolicyStrings, "skip", "hold", "sentinel", "unknown");
+PROGMEM_STRING_TABLE(MemoryModeStrings, "internal", "psram", "auto", "unknown");
+
+static const LogString *missing_policy_to_string(tsdbmath::MissingPolicy policy) {
+  return MissingPolicyStrings::get_log_str(static_cast<uint8_t>(policy), MissingPolicyStrings::LAST_INDEX);
+}
+
+static const LogString *memory_mode_to_string(tsdbmath::MemoryMode mode) {
+  return MemoryModeStrings::get_log_str(static_cast<uint8_t>(mode), MemoryModeStrings::LAST_INDEX);
+}
+
+// The esp_tsdb free-space callback takes no context: the filesystem and the count of
+// failed probes (to rate limit the warning) live in one function-local instance.
+struct FreeSpaceProbe {
+  filesystem::Filesystem *fs{nullptr};
+  uint32_t failures{0};
+};
+
+static FreeSpaceProbe &free_space_state() {
+  static FreeSpaceProbe state;
+  return state;
+}
 
 static_assert(tsdbmath::BLOCK_SIZE == TSDB_BLOCK_SIZE, "esp_tsdb changed TSDB_BLOCK_SIZE");
 static_assert(tsdbmath::BLOCK_HEADER_SIZE == TSDB_BLOCK_HEADER_SIZE, "esp_tsdb changed the block header");
@@ -47,12 +78,55 @@ static_assert(tsdbmath::max_records_for_bytes(3072, 4) == TSDB_CALC_MAX_RECORDS(
               "esp_tsdb changed TSDB_CALC_MAX_RECORDS()");
 static_assert(sizeof(tsdb_header_t) == tsdbmath::HEADER_BYTES, "esp_tsdb changed sizeof(tsdb_header_t)");
 static_assert(tsdbmath::HEADER_BYTES == TSDB_V4_EXT_NAMES_OFFSET, "esp_tsdb changed the header size");
+static_assert(tsdbmath::FILE_MAGIC == static_cast<uint32_t>(TSDB_MAGIC), "esp_tsdb changed TSDB_MAGIC");
+static_assert(tsdbmath::MAX_COLUMNS == static_cast<uint32_t>(TSDB_MAX_PARAMS), "esp_tsdb changed TSDB_MAX_PARAMS");
+static_assert(offsetof(tsdb_header_t, magic) == tsdbmath::HEADER_MAGIC_OFFSET, "esp_tsdb moved magic");
+static_assert(offsetof(tsdb_header_t, num_params) == tsdbmath::HEADER_COLUMNS_OFFSET, "esp_tsdb moved num_params");
 static_assert(offsetof(tsdb_header_t, index_stride) + sizeof(uint32_t) <= tsdbmath::HEADER_BYTES,
               "esp_tsdb moved index_stride out of the header");
+static_assert(tsdbmath::capacity_for_bytes(384 * 1024, 4) <= TSDB_CALC_MAX_RECORDS(384 * 1024, 4),
+              "capacity solver may never exceed the engine formula");
+static_assert(static_cast<int>(tsdbmath::MEMORY_INTERNAL) == static_cast<int>(TSDB_ALLOC_INTERNAL_RAM),
+              "esp_tsdb changed tsdb_alloc_strategy_t");
+static_assert(static_cast<int>(tsdbmath::MEMORY_PSRAM) == static_cast<int>(TSDB_ALLOC_PSRAM),
+              "esp_tsdb changed tsdb_alloc_strategy_t");
+static_assert(static_cast<int>(tsdbmath::MEMORY_AUTO) == static_cast<int>(TSDB_ALLOC_AUTO),
+              "esp_tsdb changed tsdb_alloc_strategy_t");
+static_assert(sizeof(tsdb_block_t) == tsdbmath::BLOCK_IN_MEMORY_BYTES, "esp_tsdb changed sizeof(tsdb_block_t)");
 static_assert(tsdbmath::SIDECAR1_BYTES == 12 + sizeof(tsdb_header_t), "esp_tsdb changed the TSH1 slot");
 static_assert(tsdbmath::SIDECAR2_BYTES == 16 + offsetof(tsdb_header_t, param_names) +
                                               (sizeof(tsdb_header_t) - offsetof(tsdb_header_t, base_params)),
               "esp_tsdb changed the TSH2 slot");
+
+// The engine's own header check (tsdb_header_is_sane), used to tell a readable history
+// from one tsdb_open() would unlink before any schema check.
+static bool header_is_sane(const tsdb_header_t &header) {
+  if (header.num_params == 0 || header.num_params > TSDB_MAX_PARAMS)
+    return false;
+  if (header.num_params > 16 && header.version < TSDB_VERSION_WIDE)
+    return false;
+  if (header.base_params != 0 && header.base_params > header.num_params)
+    return false;
+  if (header.param_size != 0 && header.param_size != 2)
+    return false;
+  const uint16_t record_size = static_cast<uint16_t>(4 + header.num_params * 2);
+  if (header.record_size != 0 && header.record_size != record_size)
+    return false;
+  const uint16_t max_records_per_block =
+      static_cast<uint16_t>((tsdbmath::BLOCK_SIZE - tsdbmath::BLOCK_HEADER_SIZE) / record_size);
+  if (header.records_per_block == 0 || header.records_per_block > max_records_per_block)
+    return false;
+  if (header.index_offset < 512 || header.index_offset > 0x10000)
+    return false;
+  if (header.index_entries > 0x100000)
+    return false;
+  if (header.index_stride == 0)
+    return false;
+  if (header.extra_param_count > 0 && (header.extra_param_count > 48 || header.overflow_record_size == 0 ||
+                                       header.overflow_record_size > TSDB_BLOCK_SIZE))
+    return false;
+  return header.max_records <= 100000000UL;
+}
 
 void TsdbComponent::add_column(const char *name, double scale, double offset) {
   TsdbColumn column;
@@ -68,6 +142,24 @@ PathBuffer TsdbComponent::format_path_() const {
   PathBuffer buffer{};
   snprintf(buffer.data(), buffer.size(), "%s/%s", this->filesystem_->get_vfs()->get_base_path(), this->file_.c_str());
   return buffer;
+}
+
+// The engine keeps two alternating durable header copies beside the database: the legacy
+// <file>.h0/.h1 and, from 2.4.4, <file>.d/h0 and h1. It adopts the newer one on open when
+// it describes at least as many records.
+bool TsdbComponent::remove_sidecars_() {
+  const PathBuffer path_buffer = this->format_path_();
+  const char *path = path_buffer.data();
+  bool removed = true;
+  for (const char *suffix : SIDECAR_SUFFIXES) {
+    char sidecar[PATH_BUFFER_SIZE + 8];
+    snprintf(sidecar, sizeof(sidecar), "%s%s", path, suffix);
+    if (remove(sidecar) != 0 && errno != ENOENT) {
+      ESP_LOGE(TAG, "%s: deleting %s failed", this->file_.c_str(), sidecar);
+      removed = false;
+    }
+  }
+  return removed;
 }
 
 // Both durable header slot formats start with {uint32 magic; uint32 seq}. The engine
@@ -137,10 +229,12 @@ bool TsdbComponent::folded_header_matches_() {
 void TsdbComponent::setup() {
   this->disable_loop();  // only needed while a storage job runs
   if (!this->check_filesystem_()) {
+    this->log_init_failure_();
     this->mark_failed(LOG_STR("filesystem not usable"));
     return;
   }
   if (!this->open_database_()) {
+    this->log_init_failure_();
     this->mark_failed(LOG_STR("opening the database"));
     return;
   }
@@ -190,57 +284,170 @@ bool TsdbComponent::check_filesystem_() {
   const uint64_t stored = ::stat(path, &info) == 0 ? static_cast<uint64_t>(info.st_size) : 0;
   // A sync rewrites the whole file copy-on-write, so there must be room for it twice. Other files
   // take their share; what the history already occupies counts towards its own.
-  const uint64_t needed = 2 * std::max<uint64_t>(this->max_file_size_, stored) + FILESYSTEM_RESERVED_BYTES;
+  const uint64_t needed =
+      2 * std::max<uint64_t>(this->max_file_size_, stored) + this->min_free_bytes_ + FILESYSTEM_RESERVED_BYTES;
   if (free_bytes + stored < needed) {
-    ESP_LOGE(TAG, "%s: %" PRIu32 " KB available on the filesystem, max_file_size needs %" PRIu32 " KB",
-             this->file_.c_str(), static_cast<uint32_t>((free_bytes + stored) / 1024),
-             static_cast<uint32_t>(needed / 1024));
+    ESP_LOGE(
+        TAG, "%s: %" PRIu32 " KB available on the filesystem, max_file_size and min_free_bytes need %" PRIu32 " KB",
+        this->file_.c_str(), static_cast<uint32_t>((free_bytes + stored) / 1024), static_cast<uint32_t>(needed / 1024));
     return false;
   }
   return true;
 }
 
+static bool database_file_exists(const char *path) {
+  FILE *file = fopen(path, "rb");
+  if (file == nullptr)
+    return false;
+  fclose(file);
+  return true;
+}
+
+// Stored column count, or 0 when absent/unreadable (never a delete reason).
+static uint32_t read_stored_columns(const char *path) {
+  FILE *file = fopen(path, "rb");
+  if (file == nullptr)
+    return 0;
+  uint8_t header[tsdbmath::HEADER_BYTES] = {};
+  const size_t read = fread(header, 1, sizeof(header), file);
+  fclose(file);
+  return tsdbmath::stored_columns(header, read);
+}
+
+// One stat() covers both the presence and the size of the database file.
+void TsdbComponent::log_init_failure_() {
+  const PathBuffer path_buffer = this->format_path_();
+  const char *path = path_buffer.data();
+  struct stat info = {};
+  const bool present = ::stat(path, &info) == 0;
+  ESP_LOGE(TAG, "  %s: %s", path, present ? LOG_STR_LITERAL("present") : LOG_STR_LITERAL("missing"));
+  if (present) {
+    ESP_LOGE(TAG, "    %" PRIu32 " bytes", static_cast<uint32_t>(info.st_size));
+  }
+  ESP_LOGE(TAG, "  heap: %" PRIu32 " bytes internal free",
+           static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL)));
+}
+
+HistoryState TsdbComponent::inspect_history_(const char *path, const LogString **reason) const {
+  FILE *file = fopen(path, "rb");
+  if (file == nullptr) {
+    if (errno == ENOENT)
+      return HistoryState::HISTORY_STATE_MISSING;
+    *reason = LOG_STR("cannot be opened");
+    return HistoryState::HISTORY_STATE_UNREADABLE;
+  }
+  tsdb_header_t header = {};
+  const size_t read = fread(&header, 1, sizeof(header), file);
+  const bool read_failed = ferror(file) != 0;
+  fclose(file);
+  if (read_failed) {
+    // fread() also returns 0 on an I/O error: a history that cannot be read is not an empty one.
+    *reason = LOG_STR("read error");
+    return HistoryState::HISTORY_STATE_UNREADABLE;
+  }
+  if (read == 0) {
+    // An empty file holds no history; the engine recreates it.
+    return HistoryState::HISTORY_STATE_MISSING;
+  }
+  if (read < sizeof(header)) {
+    *reason = LOG_STR("shorter than its header");
+    return HistoryState::HISTORY_STATE_UNREADABLE;
+  }
+  if (header.magic != static_cast<uint32_t>(TSDB_MAGIC)) {
+    *reason = LOG_STR("header magic mismatch");
+    return HistoryState::HISTORY_STATE_UNREADABLE;
+  }
+  if (header.version == 99) {
+    *reason = LOG_STR("interrupted layout migration");
+    return HistoryState::HISTORY_STATE_UNREADABLE;
+  }
+  if (!header_is_sane(header)) {
+    *reason = LOG_STR("implausible header fields");
+    return HistoryState::HISTORY_STATE_UNREADABLE;
+  }
+  return HistoryState::HISTORY_STATE_READABLE;
+}
+
 bool TsdbComponent::open_database_() {
+  const uint32_t columns = static_cast<uint32_t>(this->columns_.size());
   std::array<const char *, TSDB_COLUMN_COUNT> names{};
-  for (size_t index = 0; index < this->columns_.size(); index++)
+  for (uint32_t index = 0; index < columns; index++)
     names[index] = this->columns_[index].name.c_str();
 
-  const uint32_t max_records = tsdbmath::capacity_for_bytes(
-      this->max_file_size_, static_cast<uint32_t>(this->columns_.size()), this->index_stride_);
+  const uint32_t max_records = tsdbmath::capacity_for_bytes(this->max_file_size_, columns, this->index_stride_);
   if (max_records == 0) {
-    ESP_LOGE(TAG, "%s: max_file_size too small for %" PRIu32 " columns", this->file_.c_str(),
-             static_cast<uint32_t>(this->columns_.size()));
+    ESP_LOGE(TAG, "%s: max_file_size too small for %" PRIu32 " columns", this->file_.c_str(), columns);
     return false;
   }
   const PathBuffer path_buffer = this->format_path_();
   const char *path = path_buffer.data();
 
+  // tsdb_open() unlinks a history file it cannot read or reconstruct, before any schema
+  // check. Inspect it first so only a column mismatch the config allows may delete it.
+  const LogString *unreadable = nullptr;
+  if (this->inspect_history_(path, &unreadable) == HistoryState::HISTORY_STATE_UNREADABLE) {
+    ESP_LOGE(TAG, "%s: not opening an unreadable history (%s) - delete %s to start over", this->file_.c_str(),
+             LOG_STR_ARG(unreadable), path);
+    return false;
+  }
+
   tsdb_config_t config = {};
   config.filepath = path;
-  config.num_params = static_cast<uint8_t>(this->columns_.size());
+  config.num_params = static_cast<uint8_t>(columns);
   config.param_names = names.data();
   config.max_records = max_records;
   config.index_stride = this->index_stride_;
   config.buffer_pool_size = this->buffer_pool_size_;
-  config.alloc_strategy = TSDB_ALLOC_AUTO;
-  config.use_paged_allocation = false;
-  config.page_size = 2048;
+  config.alloc_strategy = static_cast<tsdb_alloc_strategy_t>(this->memory_mode_);
+  config.use_paged_allocation = this->paged_allocation_;
+  config.page_size = this->page_size_;
+  config.min_free_bytes = this->min_free_bytes_;
+  free_space_state().fs = this->filesystem_;
+  config.free_space_cb = this->min_free_bytes_ > 0 ? free_space_probe : nullptr;
 
   this->db_ = tsdb_open(&config);
-  if (this->db_ == nullptr) {
-    ESP_LOGE(TAG, "%s: esp_tsdb refused to open %s (%" PRIu32 " columns, up to %" PRIu32 " records)",
-             this->file_.c_str(), path, static_cast<uint32_t>(this->columns_.size()), max_records);
-    return false;
-  }
-  // The engine only compares the column count: reordered names would mislabel every new reading.
-  for (size_t index = 0; index < names.size(); index++) {
-    const char *saved = tsdb_get_param_name_h(static_cast<tsdb_t *>(this->db_), index);
-    if (saved == nullptr || strcmp(saved, names[index]) != 0) {
-      ESP_LOGE(TAG, "%s: saved column names differ at '%s' - restore them or recreate the history", this->file_.c_str(),
-               names[index]);
+  // The engine refuses another column count but not other names, which would mislabel every
+  // new reading.
+  bool schema_changed = false;
+  if (this->db_ != nullptr) {
+    bool metadata_unreadable = false;
+    schema_changed = !this->schema_matches_(&metadata_unreadable);
+    if (schema_changed)
       this->close_database_();
+    // A damaged .enc says nothing about the encoding, so it never allows a recreate.
+    if (metadata_unreadable)
+      return false;
+  } else {
+    // Only the file's own header may tell a column-count change from another failure.
+    const uint32_t stored = read_stored_columns(path);
+    schema_changed = stored != 0 && stored != columns;
+    if (!schema_changed && database_file_exists(path)) {
+      ESP_LOGW(TAG, "%s: opening failed but the stored schema is not a mismatch - keeping the file",
+               this->file_.c_str());
+    }
+  }
+  if (schema_changed && this->recreate_on_schema_change_) {
+    ESP_LOGW(TAG, "%s: the column set changed - recreating the history", this->file_.c_str());
+    if (remove(path) != 0 && errno != ENOENT) {
+      // Dropping the metadata of a history that is still there would adopt the new encoding.
+      ESP_LOGE(TAG, "%s: could not be deleted - keeping the history", path);
       return false;
     }
+    // The durable header slots would otherwise bring the old schema's history back.
+    this->remove_sidecars_();
+    char encoding[PATH_BUFFER_SIZE + 8];
+    snprintf(encoding, sizeof(encoding), "%s%s", path, ENCODING_SUFFIX);
+    remove(encoding);
+    this->db_ = tsdb_open(&config);
+    // A file that could not be deleted still carries the old columns.
+    if (this->db_ != nullptr && !this->schema_matches_(nullptr))
+      this->close_database_();
+  }
+  if (this->db_ == nullptr) {
+    ESP_LOGE(TAG, "%s: cannot use %s (%" PRIu32 " columns, up to %" PRIu32 " records)%s", this->file_.c_str(), path,
+             columns, max_records,
+             schema_changed ? LOG_STR_LITERAL(" - restore the columns or recreate the history") : LOG_STR_LITERAL(""));
+    return false;
   }
 
   tsdb_stats_t stats = {};
@@ -256,9 +463,9 @@ bool TsdbComponent::open_database_() {
   const bool have_stride = this->read_saved_index_stride_(&saved_stride);
   const uint32_t records = stats.max_records > 0 ? stats.max_records : max_records;
   const uint32_t stride = have_stride ? saved_stride : this->index_stride_;
-  const uint64_t bytes = tsdbmath::file_bytes_for(records, static_cast<uint32_t>(this->columns_.size()), stride);
+  const uint64_t bytes = tsdbmath::file_bytes_for(records, columns, stride);
   ESP_LOGI(TAG, "%s: %" PRIu32 " columns, %" PRIu32 " records (up to %" PRIu32 " KB) at %s", this->file_.c_str(),
-           static_cast<uint32_t>(this->columns_.size()), records, static_cast<uint32_t>(bytes / 1024), path);
+           static_cast<uint32_t>(names.size()), records, static_cast<uint32_t>(bytes / 1024), path);
   if (records != max_records) {
     ESP_LOGW(TAG,
              "%s: saved capacity is %" PRIu32 " records, the configured budget asks for %" PRIu32
@@ -275,6 +482,74 @@ bool TsdbComponent::open_database_() {
   // slots the engine will keep using), so the next write must really advance it.
   this->newest_sidecar_seq_ = this->newest_sidecar_seq_on_disk_();
   return true;
+}
+
+bool TsdbComponent::saved_names_match_() const {
+  auto *db = static_cast<tsdb_t *>(this->db_);
+  for (size_t index = 0; index < this->columns_.size(); index++) {
+    const char *saved = tsdb_get_param_name_h(db, index);
+    const char *name = this->columns_[index].name.c_str();
+    if (saved == nullptr || strcmp(saved, name) != 0) {
+      ESP_LOGE(TAG, "%s: column %" PRIu32 " is '%s' in the history, '%s' in the configuration", this->file_.c_str(),
+               static_cast<uint32_t>(index + 1), saved == nullptr ? "" : saved, name);
+      return false;
+    }
+  }
+  return true;
+}
+
+// The header keeps the column names but not how a value is stored, so scale_factor and offset
+// are kept in <file>.enc. A change would reread every retained sample under the new encoding.
+// Only a missing file (a history written before it existed) adopts the configured values; a
+// file that cannot be read in full is reported through `unreadable` and never adopted.
+bool TsdbComponent::encoding_matches_(bool *unreadable) const {
+  const PathBuffer path_buffer = this->format_path_();
+  char enc_path[PATH_BUFFER_SIZE + 8];
+  snprintf(enc_path, sizeof(enc_path), "%s%s", path_buffer.data(), ENCODING_SUFFIX);
+  std::vector<double> wanted;
+  for (const auto &column : this->columns_) {
+    wanted.push_back(column.scale);
+    wanted.push_back(column.offset);
+  }
+  const size_t bytes = wanted.size() * sizeof(double);
+  FILE *file = fopen(enc_path, "rb");
+  if (file != nullptr) {
+    std::vector<double> saved(wanted.size());
+    const bool whole = fread(saved.data(), 1, bytes, file) == bytes && fgetc(file) == EOF && ferror(file) == 0;
+    fclose(file);
+    if (!whole) {
+      ESP_LOGE(TAG, "%s: %s is damaged - delete it to adopt the configured scale_factor and offset",
+               this->file_.c_str(), enc_path);
+      if (unreadable != nullptr)
+        *unreadable = true;
+      return false;
+    }
+    if (memcmp(saved.data(), wanted.data(), bytes) == 0)
+      return true;
+    ESP_LOGE(TAG, "%s: scale_factor or offset differs from the history", this->file_.c_str());
+    return false;
+  }
+  if (errno != ENOENT) {
+    ESP_LOGE(TAG, "%s: %s cannot be opened", this->file_.c_str(), enc_path);
+    if (unreadable != nullptr)
+      *unreadable = true;
+    return false;
+  }
+  // Written aside and renamed, so an interruption never leaves a short file behind.
+  char tmp_path[PATH_BUFFER_SIZE + 12];
+  snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", enc_path);
+  file = fopen(tmp_path, "wb");
+  const bool written = file != nullptr && fwrite(wanted.data(), 1, bytes, file) == bytes;
+  if (file != nullptr)
+    fclose(file);
+  if (!written || rename(tmp_path, enc_path) != 0) {
+    ESP_LOGW(TAG, "%s: could not record scale_factor and offset", this->file_.c_str());
+  }
+  return true;
+}
+
+bool TsdbComponent::schema_matches_(bool *unreadable) const {
+  return this->saved_names_match_() && this->encoding_matches_(unreadable);
 }
 
 bool TsdbComponent::read_saved_index_stride_(uint32_t *stride) const {
@@ -330,6 +605,23 @@ void TsdbComponent::reopen_if_lost_() {
   this->db_lost_ = false;
   ESP_LOGI(TAG, "%s: history reopened", this->file_.c_str());
   this->status_clear_warning();
+}
+
+uint64_t TsdbComponent::free_space_probe() {
+  uint64_t total = 0;
+  uint64_t free_bytes = 0;
+  FreeSpaceProbe &state = free_space_state();
+  if (state.fs == nullptr || state.fs->space(total, free_bytes) != filesystem::FsError::FS_ERROR_NONE) {
+    // Fail closed: an unreadable free-space value must not disable min_free_bytes.
+    if (state.failures++ % PROBE_LOG_EVERY == 0) {
+      ESP_LOGW(TAG, "free space could not be read - refusing to grow the database");
+    }
+    return 0;
+  }
+  // A working probe clears the failure count, so a new outage warns at once
+  // instead of after PROBE_LOG_EVERY more failures.
+  state.failures = 0;
+  return free_bytes;
 }
 
 void TsdbComponent::loop() {
@@ -647,19 +939,33 @@ bool TsdbComponent::wait_for_job_() {
 }
 
 void TsdbComponent::dump_config() {
-  ESP_LOGCONFIG(TAG, "tsdb:");
-  ESP_LOGCONFIG(TAG, "  file: %s/%s", this->filesystem_->get_vfs()->get_base_path(), this->file_.c_str());
-  ESP_LOGCONFIG(TAG, "  columns: %" PRIu32, static_cast<uint32_t>(this->columns_.size()));
+  ESP_LOGCONFIG(TAG,
+                "tsdb:\n"
+                "  file: %s/%s\n"
+                "  recreate on schema change: %s\n"
+                "  budget: max file %" PRIu32 " KB, min free %" PRIu32 " KB, index stride %" PRIu32 "\n"
+                "  columns: %" PRIu32,
+                this->filesystem_->get_vfs()->get_base_path(), this->file_.c_str(),
+                YESNO(this->recreate_on_schema_change_), this->max_file_size_ / 1024, this->min_free_bytes_ / 1024,
+                this->index_stride_, static_cast<uint32_t>(this->columns_.size()));
   for (const TsdbColumn &column : this->columns_) {
     ESP_LOGCONFIG(TAG, "    %s: scale %.6g, offset %.6g", column.name.c_str(), column.scale, column.offset);
   }
-  ESP_LOGCONFIG(TAG, "  write interval: %" PRIu32 " ms, sync interval: %" PRIu32 " ms", this->get_update_interval(),
-                this->sync_interval_);
+  ESP_LOGCONFIG(TAG,
+                "  write interval: %" PRIu32 " ms, sync interval: %" PRIu32 " ms\n"
+                "  buffer pool: %" PRIu32 " bytes (page size: %" PRIu32 "), memory: %s, paged allocation: %s\n"
+                "  time required: %s, missing values: %s",
+                this->get_update_interval(), this->sync_interval_, this->buffer_pool_size_, this->page_size_,
+                LOG_STR_ARG(memory_mode_to_string(this->memory_mode_)), YESNO(this->paged_allocation_),
+                YESNO(this->require_time_), LOG_STR_ARG(missing_policy_to_string(this->missing_policy_)));
   ESP_LOGCONFIG(TAG,
                 "  writes: %" PRIu32 ", errors: %" PRIu32 ", dropped: %" PRIu32 ", clamped: %" PRIu32 ", held: %" PRIu32
-                ", sentinel: %" PRIu32 ", uptime: %" PRIu32 ", failed reopens: %" PRIu32,
+                ", sentinel: %" PRIu32 ", uptime: %" PRIu32,
                 this->writes_, this->write_errors_, this->dropped_, this->saturated_, this->held_, this->sentinel_,
-                this->uptime_timestamps_, this->reopen_errors_);
+                this->uptime_timestamps_);
+  if (this->reopen_errors_ > 0) {
+    ESP_LOGCONFIG(TAG, "  failed reopens: %" PRIu32, this->reopen_errors_);
+  }
 }
 
 }  // namespace esphome::tsdb

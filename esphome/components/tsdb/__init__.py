@@ -6,7 +6,17 @@ import re
 import esphome.codegen as cg
 from esphome.components import filesystem, sensor
 from esphome.components.const import CONF_COLUMNS
-from esphome.components.esp32 import add_idf_component
+from esphome.components.esp32 import (
+    VARIANT_ESP32,
+    VARIANT_ESP32C3,
+    VARIANT_ESP32C6,
+    VARIANT_ESP32H2,
+    VARIANT_ESP32P4,
+    VARIANT_ESP32S2,
+    VARIANT_ESP32S3,
+    add_idf_component,
+    only_on_variant,
+)
 from esphome.components.filesystem import (
     CONF_FILESYSTEM_ID,
     request_vfs_handles,
@@ -36,6 +46,7 @@ TsdbComponent = tsdb_ns.class_("TsdbComponent", cg.PollingComponent)
 
 tsdbmath_ns = tsdb_ns.namespace("tsdbmath")
 MissingPolicy = tsdbmath_ns.enum("MissingPolicy")
+MemoryMode = tsdbmath_ns.enum("MemoryMode")
 
 ESP_TSDB_COMPONENT = "zakery292/esp_tsdb"
 ESP_TSDB_VERSION = "2.4.4"
@@ -45,20 +56,36 @@ IDF_COMPONENTS = {ESP_TSDB_COMPONENT: ESP_TSDB_VERSION}
 
 TSDB_MAX_BASE_PARAMS = 16
 TSDB_MAX_NAME_LENGTH = 31
-FILE_NAME_MAX_BYTES = 64
+# The engine's on-disk block size, its offset inside the buffer pool (read block,
+# write cache, then the query block), and the in-memory block the pool hands out.
+# Mirrors tsdbmath::BLOCK_SIZE and tsdbmath::BLOCK_IN_MEMORY_BYTES; keep in step.
+TSDB_BLOCK_BYTES = 1024
+TSDB_BLOCK_IN_MEMORY_BYTES = 1376
+TSDB_QUERY_BLOCK_OFFSET = 2 * TSDB_BLOCK_BYTES
+TSDB_POOL_BLOCKS = (0, TSDB_BLOCK_BYTES, TSDB_QUERY_BLOCK_OFFSET)
+# Smallest page that holds every block of the pool inside one page.
+TSDB_DEFAULT_PAGE_SIZE = 4 * TSDB_BLOCK_BYTES
 MIN_FILE_SIZE = 4096
 # The database, plus the files the engine and the component open beside it.
 OPEN_FILES = 3
+# tsdb.cpp builds paths in a 128-byte buffer: the limit is bytes, not characters.
+FILE_NAME_MAX_BYTES = 64
 
+CONF_RECREATE_ON_SCHEMA_CHANGE = "recreate_on_schema_change"
 CONF_MAX_FILE_SIZE = "max_file_size"
 CONF_INDEX_STRIDE = "index_stride"
 CONF_BUFFER_POOL_SIZE = "buffer_pool_size"
+CONF_MEMORY = "memory"
+CONF_PAGED_ALLOCATION = "paged_allocation"
+CONF_PAGE_SIZE = "page_size"
 CONF_SYNC_INTERVAL = "sync_interval"
+CONF_MIN_FREE_BYTES = "min_free_bytes"
 CONF_REQUIRE_TIME = "require_time"
 CONF_ON_MISSING = "on_missing"
 CONF_SCALE_FACTOR = "scale_factor"
 CONF_TSDB_ID = "tsdb_id"
 
+MEMORY_MODES = MemoryMode.options("internal", "psram", "auto", prefix="MEMORY_")
 MISSING_POLICIES = MissingPolicy.options("skip", "hold", "sentinel", prefix="MISSING_")
 
 _SIZE_UNITS = {
@@ -111,6 +138,50 @@ def _validate_file_name(value: str) -> str:
     return value
 
 
+def _validate_min_free_bytes(value: object) -> int:
+    return _validate_size(value, allow_zero=True)
+
+
+def _validate_buffer_pool_size(value: object) -> int:
+    bytes_ = _validate_size(value)
+    # The engine slices the pool into a read block, a write cache and a query block, each
+    # a full in-memory block, so a smaller pool leaves them outside it and every read,
+    # write and query has to allocate one.
+    minimum = TSDB_QUERY_BLOCK_OFFSET + TSDB_BLOCK_IN_MEMORY_BYTES
+    if bytes_ <= minimum:
+        raise cv.Invalid(
+            f"buffer_pool_size must be larger than {minimum} bytes: the engine needs a "
+            f"{TSDB_BLOCK_IN_MEMORY_BYTES}-byte read block, write cache and query block"
+        )
+    return bytes_
+
+
+def _validate_page_geometry(config: ConfigType) -> None:
+    if not config.get(CONF_PAGED_ALLOCATION, False):
+        return
+    page = config.get(CONF_PAGE_SIZE, TSDB_DEFAULT_PAGE_SIZE)
+    # Every pool block has to stay inside one page, otherwise the engine allocates and
+    # frees a fallback buffer for each read, write, aggregate and CSV query.
+    for offset in TSDB_POOL_BLOCKS:
+        if offset % page + TSDB_BLOCK_IN_MEMORY_BYTES > page:
+            raise cv.Invalid(
+                f"page_size {page} splits an engine block across pages: use a page of "
+                f"{TSDB_DEFAULT_PAGE_SIZE} bytes or more, or turn paged_allocation off"
+            )
+
+
+def _require_psram_component(mode: str) -> str:
+    if mode == "psram":
+        return cv.requires_component("psram")(mode)
+    return mode
+
+
+# Composed, so the language schema dumper sees the choices.
+_validate_memory = cv.All(
+    cv.one_of(*MEMORY_MODES, lower=True), _require_psram_component
+)
+
+
 def _validate_config(config: ConfigType) -> ConfigType:
     columns = config[CONF_COLUMNS]
     names = [column[CONF_NAME] for column in columns]
@@ -131,6 +202,7 @@ def _validate_config(config: ConfigType) -> ConfigType:
     # Capacity is derived from this budget at boot; too small a one holds no record.
     if config[CONF_MAX_FILE_SIZE] < MIN_FILE_SIZE:
         raise cv.Invalid("max_file_size must be at least 4KB")
+    _validate_page_geometry(config)
     return config
 
 
@@ -148,24 +220,50 @@ COLUMN_SCHEMA = cv.Schema(
 
 CONFIG_SCHEMA = cv.All(
     cv.only_on_esp32,
-    # The engines are ESP-IDF components from the registry; arduino-esp32 is untested.
+    # The engines are ESP-IDF components from the registry and the component is
+    # built and tested with esp-idf only; arduino-esp32 is not exercised.
     cv.only_with_framework(Framework.ESP_IDF),
+    # The pinned esp_tsdb release declares targets ESP32, S2, S3, C3, C6, H2 and P4;
+    # any other variant would pass validation and then fail dependency resolution.
+    only_on_variant(
+        supported=[
+            VARIANT_ESP32,
+            VARIANT_ESP32S2,
+            VARIANT_ESP32S3,
+            VARIANT_ESP32C3,
+            VARIANT_ESP32C6,
+            VARIANT_ESP32H2,
+            VARIANT_ESP32P4,
+        ],
+        msg_prefix="tsdb",
+    ),
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(TsdbComponent),
             cv.Optional(CONF_FILE, default="history.tsdb"): cv.All(
                 cv.string_strict, cv.Length(min=1), _validate_file_name
             ),
+            cv.Optional(CONF_RECREATE_ON_SCHEMA_CHANGE, default=False): cv.boolean,
             cv.Optional(CONF_MAX_FILE_SIZE, default="224KB"): _validate_size,
             cv.Optional(CONF_INDEX_STRIDE, default=380): cv.int_range(
                 min=1, max=100000
             ),
             cv.Optional(CONF_BUFFER_POOL_SIZE, default="4KB"): cv.All(
-                _validate_size, cv.Range(min=1024, max=256 * 1024)
+                cv.string, _validate_buffer_pool_size, cv.Range(max=256 * 1024)
+            ),
+            cv.Optional(CONF_MEMORY, default="auto"): _validate_memory,
+            cv.Optional(CONF_PAGED_ALLOCATION, default=False): cv.boolean,
+            cv.Optional(CONF_PAGE_SIZE, default=TSDB_DEFAULT_PAGE_SIZE): cv.All(
+                cv.string,
+                _validate_size,
+                cv.Range(min=TSDB_BLOCK_BYTES, max=64 * 1024),
             ),
             cv.Optional(
                 CONF_SYNC_INTERVAL, default="15min"
             ): cv.positive_time_period_milliseconds,
+            cv.Optional(CONF_MIN_FREE_BYTES, default="32KB"): cv.All(
+                cv.string, _validate_min_free_bytes
+            ),
             cv.Optional(CONF_REQUIRE_TIME, default=True): cv.boolean,
             cv.Optional(CONF_TIME_ID): cv.use_id(RealTimeClock),
             cv.Optional(CONF_ON_MISSING, default="skip"): cv.one_of(
@@ -210,10 +308,15 @@ async def to_code(config: ConfigType) -> None:
 
     cg.add(var.set_file(config[CONF_FILE]))
     cg.add(var.set_filesystem(await cg.get_variable(config[CONF_FILESYSTEM_ID])))
+    cg.add(var.set_recreate_on_schema_change(config[CONF_RECREATE_ON_SCHEMA_CHANGE]))
     cg.add(var.set_max_file_size(config[CONF_MAX_FILE_SIZE]))
     cg.add(var.set_index_stride(config[CONF_INDEX_STRIDE]))
     cg.add(var.set_buffer_pool_size(config[CONF_BUFFER_POOL_SIZE]))
+    cg.add(var.set_memory_mode(MEMORY_MODES[config[CONF_MEMORY]]))
+    cg.add(var.set_paged_allocation(config[CONF_PAGED_ALLOCATION]))
+    cg.add(var.set_page_size(config[CONF_PAGE_SIZE]))
     cg.add(var.set_sync_interval(config[CONF_SYNC_INTERVAL]))
+    cg.add(var.set_min_free_bytes(config[CONF_MIN_FREE_BYTES]))
     cg.add(var.set_require_time(config[CONF_REQUIRE_TIME]))
     cg.add(var.set_missing_policy(MISSING_POLICIES[config[CONF_ON_MISSING]]))
     if CONF_TIME_ID in config:
@@ -221,7 +324,8 @@ async def to_code(config: ConfigType) -> None:
 
     cg.add_define("TSDB_COLUMN_COUNT", len(config[CONF_COLUMNS]))
     for index, column in enumerate(config[CONF_COLUMNS]):
-        # repr() is a double literal; cg's float form appends `f` and loses the range.
+        # add_column() takes doubles: a plain float becomes a `1.0f` literal, which
+        # underflows or overflows the scales the config accepts.
         scale = cg.RawExpression(repr(column[CONF_SCALE_FACTOR]))
         offset = cg.RawExpression(repr(column[CONF_OFFSET]))
         cg.add(var.add_column(column[CONF_NAME], scale, offset))

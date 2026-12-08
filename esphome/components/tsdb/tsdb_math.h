@@ -1,4 +1,7 @@
 #pragma once
+// Core math of the tsdb logger: int16 encoding and esp_tsdb 2.4.4 file geometry, checked in tsdb.cpp.
+
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -18,15 +21,42 @@ enum MissingPolicy : uint8_t {
   MISSING_SENTINEL = 2,
 };
 
+// Buffer pool location (mirrors tsdb_alloc_strategy_t).
+enum MemoryMode : uint8_t {
+  MEMORY_INTERNAL = 0,
+  MEMORY_PSRAM = 1,
+  MEMORY_AUTO = 2,
+};
+
 static constexpr uint32_t BLOCK_SIZE = 1024;
 static constexpr uint32_t BLOCK_HEADER_SIZE = 8;
+// sizeof(tsdb_block_t): the engine's in-memory block, checked in tsdb.cpp.
+static constexpr uint32_t BLOCK_IN_MEMORY_BYTES = 1376;
 static constexpr uint32_t HEADER_BYTES = 584;
 static constexpr uint32_t TIMESTAMP_BYTES = 4;
 static constexpr uint32_t COLUMN_BYTES = 2;
 static constexpr uint32_t INDEX_ENTRY_BYTES = 8;
 static constexpr uint32_t INDEX_OFFSET = 1024;
-static constexpr uint32_t INDEX_DEFAULT_STRIDE = 380;
+static constexpr uint32_t INDEX_DEFAULT_STRIDE = 380;  // mirrors TSDB_DEFAULT_INDEX_STRIDE in __init__.py
 static constexpr uint32_t MAX_RECORDS_RESERVE = 2048;
+
+// Header probe for schema changes (offsets mirror tsdb_header_t).
+static constexpr uint32_t FILE_MAGIC = 0x45545344u;
+static constexpr uint32_t HEADER_MAGIC_OFFSET = 0;
+static constexpr uint32_t HEADER_COLUMNS_OFFSET = 8;
+static constexpr uint32_t MAX_COLUMNS = 64;
+
+// Stored column count, or 0 when not a readable header (never a reason to delete).
+constexpr uint32_t stored_columns(const uint8_t *buffer, size_t length) {
+  if (buffer == nullptr || length < HEADER_COLUMNS_OFFSET + 1)
+    return 0;
+  const uint32_t magic = static_cast<uint32_t>(buffer[0]) | (static_cast<uint32_t>(buffer[1]) << 8) |
+                         (static_cast<uint32_t>(buffer[2]) << 16) | (static_cast<uint32_t>(buffer[3]) << 24);
+  if (magic != FILE_MAGIC)
+    return 0;
+  const uint32_t columns = buffer[HEADER_COLUMNS_OFFSET];
+  return columns >= 1 && columns <= MAX_COLUMNS ? columns : 0;
+}
 
 // Timestamps below this are a boot counter, not a clock.
 static constexpr uint32_t MIN_VALID_TIMESTAMP = 1000000000;

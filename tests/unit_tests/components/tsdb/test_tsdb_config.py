@@ -14,13 +14,18 @@ from esphome.components.filesystem import CONF_FILESYSTEM_ID
 from esphome.components.tsdb import (
     CONF_COLUMNS,
     CONF_MAX_FILE_SIZE,
+    CONF_MIN_FREE_BYTES,
     CONF_NAME,
     CONF_OFFSET,
     CONF_SCALE_FACTOR,
+    CONF_SENSOR,
     IDF_COMPONENTS,
     _final_validate,
+    _validate_buffer_pool_size,
     _validate_config,
     _validate_file_name,
+    _validate_memory,
+    _validate_min_free_bytes,
     _validate_size,
 )
 import esphome.config_validation as cv
@@ -89,23 +94,86 @@ def test_validate_file_name_accepts_plain() -> None:
     assert _validate_file_name("history.tsdb") == "history.tsdb"
 
 
-def _column(
-    name: str = "temperature", scale_factor: float = 1.0, offset: float = 0.0
-) -> dict:
-    return {
+def test_validate_min_free_bytes_allows_zero() -> None:
+    assert _validate_min_free_bytes(0) == 0
+    assert _validate_min_free_bytes("32KB") == 32 * 1024
+
+
+@pytest.mark.parametrize("value", ["1KB", "2KB", "3KB", 3072, 3424])
+def test_validate_buffer_pool_size_keeps_the_query_block(value: object) -> None:
+    # The engine needs a full in-memory block for its read block, write cache and query block.
+    with pytest.raises(cv.Invalid, match="larger than 3424 bytes"):
+        _validate_buffer_pool_size(value)
+
+
+def test_validate_buffer_pool_size_accepts_a_usable_pool() -> None:
+    assert _validate_buffer_pool_size(3425) == 3425
+    assert _validate_buffer_pool_size("4KB") == 4096
+    assert _validate_buffer_pool_size("32KB") == 32 * 1024
+
+
+@pytest.mark.parametrize("page_size", [1024, 1500, 2048, 3000, 3072])
+def test_validate_config_rejects_a_page_that_splits_a_pool_block(
+    page_size: object,
+) -> None:
+    config = _config(paged_allocation=True, page_size=page_size)
+    with pytest.raises(cv.Invalid, match="splits an engine block across pages"):
+        _validate_config(config)
+
+
+@pytest.mark.parametrize("page_size", [4096, 6144, 8192])
+def test_validate_config_accepts_a_contiguous_page(page_size: int) -> None:
+    config = _config(paged_allocation=True, page_size=page_size)
+    assert _validate_config(config) is config
+
+
+def test_validate_config_ignores_the_page_size_without_paged_allocation() -> None:
+    config = _config(paged_allocation=False, page_size=1500)
+    assert _validate_config(config) is config
+
+
+def _column(name: str = "value", **kwargs: object) -> dict:
+    column: dict = {
         CONF_NAME: name,
-        CONF_SCALE_FACTOR: scale_factor,
-        CONF_OFFSET: offset,
+        CONF_SCALE_FACTOR: 1.0,
+        CONF_OFFSET: 0.0,
+        CONF_SENSOR: "source",
     }
+    column.update(kwargs)
+    return column
 
 
-def _config(columns: list[dict] | None = None, **overrides: int) -> dict:
-    config = {
-        CONF_COLUMNS: [_column()] if columns is None else columns,
+def _config(**kwargs: object) -> dict:
+    config: dict = {
+        CONF_COLUMNS: [_column()],
+        CONF_MIN_FREE_BYTES: 32 * 1024,
         CONF_MAX_FILE_SIZE: 224 * 1024,
     }
-    config.update(overrides)
+    config.update(kwargs)
     return config
+
+
+def test_validate_config_accepts_a_fitting_budget() -> None:
+    config = _config()
+    assert _validate_config(config) is config
+
+
+def test_validate_config_rejects_duplicate_column_names() -> None:
+    config = _config(columns=[_column("value"), _column("value")])
+    with pytest.raises(cv.Invalid, match="duplicate column name"):
+        _validate_config(config)
+
+
+def test_validate_config_rejects_a_file_budget_without_a_record() -> None:
+    assert _validate_config(_config(**{CONF_MAX_FILE_SIZE: 4096}))
+    with pytest.raises(cv.Invalid, match="at least 4KB"):
+        _validate_config(_config(**{CONF_MAX_FILE_SIZE: 4095}))
+
+
+def test_validate_config_rejects_zero_scale_factor() -> None:
+    config = _config(columns=[_column(scale_factor=0.0)])
+    with pytest.raises(cv.Invalid, match="scale_factor must not be 0"):
+        _validate_config(config)
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
@@ -122,22 +190,6 @@ def test_validate_config_rejects_non_finite_offset(bad: float) -> None:
         _validate_config(_config(columns=[_column(offset=bad)]))
 
 
-def test_validate_config_rejects_a_file_budget_without_a_record() -> None:
-    assert _validate_config(_config(max_file_size=4096))
-    with pytest.raises(cv.Invalid, match="at least 4KB"):
-        _validate_config(_config(max_file_size=4095))
-
-
-def test_validate_config_rejects_zero_scale_factor() -> None:
-    with pytest.raises(cv.Invalid, match="scale_factor must not be 0"):
-        _validate_config(_config(columns=[_column(scale_factor=0.0)]))
-
-
-def test_validate_config_rejects_duplicate_column_names() -> None:
-    with pytest.raises(cv.Invalid, match="duplicate column name"):
-        _validate_config(_config(columns=[_column("a"), _column("a")]))
-
-
 def test_validate_config_accepts_finite_boundaries() -> None:
     config = _config(columns=[_column(scale_factor=1e300, offset=-1e300)])
     assert _validate_config(config) is config
@@ -147,6 +199,21 @@ def test_validate_config_limits_column_names_by_utf8_bytes() -> None:
     assert _validate_config(_config(columns=[_column("é" * 15 + "A")]))
     with pytest.raises(cv.Invalid, match="longer than 31 bytes"):
         _validate_config(_config(columns=[_column("é" * 16)]))
+
+
+@pytest.mark.parametrize("value", ["internal", "auto", "AUTO"])
+def test_validate_memory_accepts_modes(value: str) -> None:
+    assert _validate_memory(value) == value.lower()
+
+
+def test_validate_memory_rejects_unknown_mode() -> None:
+    with pytest.raises(cv.Invalid):
+        _validate_memory("sdram")
+
+
+def test_validate_memory_requires_the_psram_component() -> None:
+    with pytest.raises(cv.Invalid, match="requires component psram"):
+        _validate_memory("psram")
 
 
 def test_idf_manifest_declares_the_engine_versions() -> None:
